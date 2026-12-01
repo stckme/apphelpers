@@ -8,7 +8,12 @@ from fastapi.routing import APIRoute
 from starlette.requests import Request
 
 from apphelpers.async_sessions import SessionDBHandler
-from apphelpers.db import async_dbtransaction_ctx, dbtransaction_ctx, peewee_enabled
+from apphelpers.db import (
+    async_dbtransaction_ctx,
+    dbtransaction_ctx,
+    peewee_enabled,
+    AsyncPostgresqlDatabase,
+)
 from apphelpers.errors.fastapi import (
     BaseError,
     HTTP401Unauthorized,
@@ -522,7 +527,7 @@ class APIFactory:
 
     def setup_db_transaction(self, db):
         if peewee_enabled:
-            if str(type(db).__name__) == "AsyncPostgresqlDatabase":
+            if isinstance(db, AsyncPostgresqlDatabase):
                 self.db_tr_wrapper = async_dbtransaction(db)
             else:
                 self.db_tr_wrapper = dbtransaction(db)
