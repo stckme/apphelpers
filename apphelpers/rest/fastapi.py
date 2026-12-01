@@ -157,7 +157,7 @@ if peewee_enabled:
 
                 @wraps(f)
                 async def async_wrapper(*ar, **kw):
-                    with async_dbtransaction_ctx(db):
+                    async with async_dbtransaction_ctx(db):
                         return await f(*ar, **kw)
 
                 return async_wrapper
@@ -165,8 +165,10 @@ if peewee_enabled:
 
                 @wraps(f)
                 async def sync_wrapper(*ar, **kw):
-                    with async_dbtransaction_ctx(db):
-                        return f(*ar, **kw)
+                    async with async_dbtransaction_ctx(db):
+                        # Run sync peewee code in a greenlet so its queries
+                        # bridge to the async connection via await_()
+                        return await db.run(f, *ar, **kw)
 
                 return sync_wrapper
 
