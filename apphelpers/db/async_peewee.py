@@ -3,6 +3,7 @@ import logging
 import os
 from contextlib import asynccontextmanager
 from functools import wraps
+import ssl
 
 import pytz
 from playhouse.postgres_ext import DateTimeTZField
@@ -23,15 +24,25 @@ def create_pgdb_pool(
     password=None,
     port=None,
     sslmode=None,
+    sslrootcert=None,
     pool_size=32,
     pool_min_size=1,
     acquire_timeout=10,
     **options,
 ):
-    if sslmode is not None:
-        if "ssl" in options:
-            raise ValueError("Specify either sslmode or ssl, not both")
-        options["ssl"] = sslmode
+    match sslmode:
+        case "verify-full" | "verify-ca":
+            sslctx = ssl.create_default_context(
+                ssl.Purpose.SERVER_AUTH, cafile=sslrootcert
+            )
+            sslctx.check_hostname = True
+            sslctx.verify_mode = ssl.CERT_REQUIRED
+        case "require":
+            sslctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
+            sslctx.check_hostname = False
+            sslctx.verify_mode = ssl.CERT_NONE
+        case _:
+            sslctx = None
 
     return AsyncPostgresqlDatabase(
         database=database,
@@ -39,6 +50,7 @@ def create_pgdb_pool(
         user=user,
         password=password,
         port=port,
+        ssl=sslctx,
         pool_size=pool_size,
         pool_min_size=pool_min_size,
         acquire_timeout=acquire_timeout,
