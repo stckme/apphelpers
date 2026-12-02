@@ -3,6 +3,12 @@ from __future__ import annotations
 from collections.abc import Iterable
 from enum import Enum
 
+from apphelpers.rest.cache import (
+    DEFAULT_LOCK_TIMEOUT,
+    DEFAULT_WAIT_TIMEOUT,
+    make_cached_callable,
+)
+
 
 def _unpack(objs):
     if isinstance(objs, Iterable) and not isinstance(objs, (str, bytes)):
@@ -111,3 +117,37 @@ def skip_dbtransaction(func):
 
     func.skip_dbtransaction = True
     return func
+
+
+def cache(
+    ttl=None,
+    *,
+    key_prefix=None,
+    lock_timeout=DEFAULT_LOCK_TIMEOUT,
+    wait_timeout=DEFAULT_WAIT_TIMEOUT,
+):
+    """[FastAPI] Cache JSON-serializable API responses in Redis (never expiring).
+
+    Supports ``@ep.cache``, ``@ep.cache(ttl=None)``, and ``@ep.cache(ttl=60)``.
+    Attaches ``.recompute(*args, **kwargs)`` on the decorated function to force
+    immediate recomputation and overwrite the cached value regardless of ``ttl``.
+    """
+    if callable(ttl):
+        return make_cached_callable(
+            ttl,
+            ttl=None,
+            key_prefix=key_prefix,
+            lock_timeout=lock_timeout,
+            wait_timeout=wait_timeout,
+        )
+
+    def decorator(func):
+        return make_cached_callable(
+            func,
+            ttl=ttl,
+            key_prefix=key_prefix,
+            lock_timeout=lock_timeout,
+            wait_timeout=wait_timeout,
+        )
+
+    return decorator

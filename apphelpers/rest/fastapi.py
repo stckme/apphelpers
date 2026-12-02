@@ -22,14 +22,18 @@ from apphelpers.errors.fastapi import (
     InvalidSessionError,
 )
 from apphelpers.rest import endpoint as ep
+from apphelpers.rest.cache import DEFAULT_KEY_PREFIX, configure_api_cache
 from apphelpers.rest.common import User, notify_honeybadger, phony
 
 if settings.get("HONEYBADGER_API_KEY"):
     from honeybadger import Honeybadger
 
 
-def raise_not_found_on_none(f):
-    if getattr(f, "not_found_on_none", None) is True:
+def raise_not_found_on_none(f, enabled=None):
+    should_raise = (
+        getattr(f, "not_found_on_none", None) is True if enabled is None else enabled
+    )
+    if should_raise:
         if inspect.iscoroutinefunction(f):
 
             @wraps(f)
@@ -182,6 +186,26 @@ else:
                 yield
 
         return Depends(dependency)
+
+    def _piccolo_dbtransaction_wrapper(engine, allow_nested=True):
+        def wrapper(f):
+            if inspect.iscoroutinefunction(f):
+
+                @wraps(f)
+                async def async_wrapper(*ar, **kw):
+                    async with dbtransaction_ctx(engine, allow_nested=allow_nested):
+                        return await f(*ar, **kw)
+
+                return async_wrapper
+
+            @wraps(f)
+            async def sync_wrapper(*ar, **kw):
+                async with dbtransaction_ctx(engine, allow_nested=allow_nested):
+                    return f(*ar, **kw)
+
+            return sync_wrapper
+
+        return wrapper
 
 
 async def get_current_user(request: Request):
@@ -462,13 +486,16 @@ class APIFactory:
         site_identifier=None,
         auth_header_name="Authorization",
         auth_cookie_name="__s",
+        cache_conn=None,
     ):
         self.access_wrapper = phony
         self.multi_site_enabled = False
         self.site_identifier = site_identifier
         self.urls_prefix = urls_prefix.rstrip("/")
         self.db_tr_wrapper = phony
+        self._piccolo_tr_wrapper = phony
         self.honeybadger_wrapper = phony
+        self.api_cache = None
 
         self.sessions = None
         self.sessiondb_conn = sessiondb_conn
@@ -476,6 +503,8 @@ class APIFactory:
             self.enable_multi_site(site_identifier)
         if sessiondb_conn:
             self.setup_session_db(sessiondb_conn)
+        if cache_conn is not None:
+            self.setup_cache(cache_conn)
 
         self.unsecure_router = APIRouter()
         self.auth_by_header_router = APIRouter(route_class=AuthByHeaderRouter)
@@ -537,6 +566,7 @@ class APIFactory:
         else:
             # For piccolo, dbtransaction is handled as dependency,
             # we need separate routers with dbtransaction dependency
+            self._piccolo_tr_wrapper = _piccolo_dbtransaction_wrapper(db)
             self.unsecure_router_with_dbtransaction = APIRouter(
                 dependencies=[dbtransaction(db)]
             )
@@ -567,6 +597,65 @@ class APIFactory:
         hb = Honeybadger()
         hb.configure(api_key=api_key)
         self.honeybadger_wrapper = honeybadger_wrapper(hb)
+
+    def setup_cache(
+        self,
+        cache_conn,
+        *,
+        debug=None,
+        logger=None,
+        namespace=DEFAULT_KEY_PREFIX,
+    ):
+        """Configure Redis-backed API response caching for ``@ep.cache`` endpoints."""
+        if debug is None:
+            debug = bool(settings.get("DEBUG", False))
+        if logger is None:
+            from apphelpers.loggers import app_logger
+
+            logger = app_logger
+        self.api_cache = configure_api_cache(
+            cache_conn,
+            debug=debug,
+            logger=logger,
+            namespace=namespace,
+        )
+        return self.api_cache
+
+    def _require_api_cache(self):
+        if self.api_cache is None:
+            raise RuntimeError(
+                "API cache is not configured. Call api_factory.setup_cache(...) first."
+            )
+        return self.api_cache
+
+    async def precompute(
+        self,
+        func,
+        *args,
+        force=False,
+        periodic=False,
+        interval=None,
+        **kwargs,
+    ):
+        """Explicitly pre-compute and cache ``func(*args, **kwargs)`` at startup."""
+        return await self._require_api_cache().precompute(
+            func,
+            *args,
+            force=force,
+            periodic=periodic,
+            interval=interval,
+            **kwargs,
+        )
+
+    def schedule_refresh(self, func, *args, interval=None, **kwargs):
+        """Register ``func(*args, **kwargs)`` for periodic background refresh."""
+        return self._require_api_cache().schedule_refresh(
+            func, *args, interval=interval, **kwargs
+        )
+
+    def cache_lifespan(self):
+        """Return an async context manager that runs periodic refreshes and cleanup."""
+        return self._require_api_cache().lifespan()
 
     def setup_auth_header(self, auth_header_name: str):
         AuthByHeaderRouter.set_auth_header_name(auth_header_name)
@@ -727,7 +816,12 @@ class APIFactory:
         )
 
     def choose_router(self, f):
-        if peewee_enabled or getattr(f, "skip_dbtransaction", False):
+        if (
+            peewee_enabled
+            or getattr(f, "skip_dbtransaction", False)
+            or hasattr(f, "_api_cache_spec")
+            or self.unsecure_router_with_dbtransaction is None
+        ):
             if getattr(f, "auth_by_cookie_or_header", False):
                 if getattr(f, "login_optional", False):
                     return self.optional_auth_by_cookie_or_header_router
@@ -800,9 +894,27 @@ class APIFactory:
             f"[{method.__name__.upper()}] => {f.__module__}:{f.__name__}",
         )
         m = method(*method_args, **method_kw)
-        f = self.access_wrapper(
-            self.honeybadger_wrapper(raise_not_found_on_none(db_tr_wrapper(f)))
-        )
+        cache_spec = getattr(f, "_api_cache_spec", None)
+        if cache_spec is not None:
+            api_cache = self._require_api_cache()
+            raw_f = cache_spec.func
+            inner_db_wrapper = (
+                phony
+                if getattr(f, "skip_dbtransaction", False)
+                else (
+                    self.db_tr_wrapper if peewee_enabled else self._piccolo_tr_wrapper
+                )
+            )
+            db_wrapped = inner_db_wrapper(raw_f)
+            api_cache.register_compute_fn(cache_spec, db_wrapped)
+            not_found_enabled = getattr(f, "not_found_on_none", None) is True
+            compute_fn = raise_not_found_on_none(db_wrapped, enabled=not_found_enabled)
+            cached_f = api_cache.wrap_endpoint(cache_spec, compute_fn, outer_func=f)
+            f = self.access_wrapper(self.honeybadger_wrapper(cached_f))
+        else:
+            f = self.access_wrapper(
+                self.honeybadger_wrapper(raise_not_found_on_none(db_tr_wrapper(f)))
+            )
         # NOTE: ^ wrapper ordering is important. access_wrapper needs request which
         # others don't. If access_wrapper comes late in the order it won't be passed
         # request parameter.
