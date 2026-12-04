@@ -243,22 +243,26 @@ async def test_fastapi_auth_runs_before_cache(
     vip_sid = await sessionsdb.create(uid=5001, groups=["vip"])
     basic_sid = await sessionsdb.create(uid=5002, groups=["basic"])
 
-    for path, expected in (("/secure-above", "above"), ("/secure-below", "below")):
-        ok = await client.get(path, headers={"Authorization": vip_sid})
-        assert ok.status_code == 200
-        assert ok.json()["secret"] == expected
+    try:
+        for path, expected in (("/secure-above", "above"), ("/secure-below", "below")):
+            ok = await client.get(path, headers={"Authorization": vip_sid})
+            assert ok.status_code == 200
+            assert ok.json()["secret"] == expected
 
-        # Unauthenticated / unauthorized requests are still blocked when cache is warm
-        assert (await client.get(path)).status_code == 401
-        assert (
-            await client.get(path, headers={"Authorization": basic_sid})
-        ).status_code == 403
+            # Unauthenticated / unauthorized requests are still blocked when warm
+            assert (await client.get(path)).status_code == 401
+            assert (
+                await client.get(path, headers={"Authorization": basic_sid})
+            ).status_code == 403
 
-        before_calls = state["secure_calls"]
-        ok2 = await client.get(path, headers={"Authorization": vip_sid})
-        assert ok2.status_code == 200
-        assert ok2.json() == ok.json()
-        assert state["secure_calls"] == before_calls
+            before_calls = state["secure_calls"]
+            ok2 = await client.get(path, headers={"Authorization": vip_sid})
+            assert ok2.status_code == 200
+            assert ok2.json() == ok.json()
+            assert state["secure_calls"] == before_calls
+    finally:
+        await sessionsdb.destroy(vip_sid)
+        await sessionsdb.destroy(basic_sid)
 
 
 @pytest.mark.asyncio
@@ -289,31 +293,34 @@ async def test_fastapi_db_cached_endpoint_recompute_and_tick(cached_app_bundle):
     cached_book_count = cached_app_bundle["endpoints"]["cached_book_count"]
 
     await Book.delete(force=True).run()
-    await Book.insert(Book(name="Clean Code")).run()
+    try:
+        await Book.insert(Book(name="Clean Code")).run()
 
-    r1 = await client.get("/cached-books")
-    assert r1.status_code == 200
-    assert r1.json() == 1
-    assert state["book_calls"] == 1
+        r1 = await client.get("/cached-books")
+        assert r1.status_code == 200
+        assert r1.json() == 1
+        assert state["book_calls"] == 1
 
-    # Insert another book; cached endpoint still returns 1 and increments hits
-    await Book.insert(Book(name="Refactoring")).run()
-    r2 = await client.get("/cached-books")
-    assert r2.json() == 1
-    assert state["book_calls"] == 1
-    assert (await cached_book_count.stats())["hits"] == 1
+        # Insert another book; cached endpoint still returns 1 and increments hits
+        await Book.insert(Book(name="Refactoring")).run()
+        r2 = await client.get("/cached-books")
+        assert r2.json() == 1
+        assert state["book_calls"] == 1
+        assert (await cached_book_count.stats())["hits"] == 1
 
-    # Tick rebuilds inside Piccolo DB transaction once TTL passes
-    await asyncio.sleep(0.15)
-    res = await atick(funcs=[cached_book_count])
-    assert res["rebuilt"] == 1
-    assert (await cached_book_count.stats())["hits"] == 0
-    assert (await client.get("/cached-books")).json() == 2
+        # Tick rebuilds inside Piccolo DB transaction once TTL passes
+        await asyncio.sleep(0.15)
+        res = await atick(funcs=[cached_book_count])
+        assert res["rebuilt"] == 1
+        assert (await cached_book_count.stats())["hits"] == 0
+        assert (await client.get("/cached-books")).json() == 2
 
-    # Explicit recompute refreshes immediately too
-    await Book.insert(Book(name="Design Patterns")).run()
-    assert await cached_book_count.recompute() == 3
-    assert (await client.get("/cached-books")).json() == 3
+        # Explicit recompute refreshes immediately too
+        await Book.insert(Book(name="Design Patterns")).run()
+        assert await cached_book_count.recompute() == 3
+        assert (await client.get("/cached-books")).json() == 3
+    finally:
+        await Book.delete(force=True).run()
 
 
 def test_registering_cached_endpoint_without_setup_cache_raises():
