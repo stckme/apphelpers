@@ -9,6 +9,7 @@ from uuid import UUID
 from converge import settings
 import pytest
 import pytest_asyncio
+from redis import Redis as SyncRedis
 from redis.asyncio import Redis as AsyncRedis
 
 from apphelpers.rest import endpoint as ep
@@ -359,8 +360,10 @@ async def test_atick_rebuilds_active_entries_and_deletes_unused_entries(api_cach
 
 def test_sync_tick_for_celery_handles_sync_async_and_db_wrapper():
     rconn_params = _redis_params()
-    rconn = AsyncRedis(**rconn_params, decode_responses=True)
-    asyncio.run(_clear_namespace(rconn))
+    rconn = SyncRedis(**rconn_params, decode_responses=True)
+    existing_keys = rconn.keys(f"{TEST_NAMESPACE}:*")
+    if existing_keys:
+        rconn.delete(*existing_keys)
     reset_api_cache(clear_registry=True)
 
     wrapped_calls = {"count": 0}
@@ -415,8 +418,10 @@ def test_sync_tick_for_celery_handles_sync_async_and_db_wrapper():
     finally:
         asyncio.run(cache.close())
         reset_api_cache(clear_registry=True)
-        asyncio.run(_clear_namespace(rconn))
-        asyncio.run(rconn.aclose())
+        cleanup_keys = rconn.keys(f"{TEST_NAMESPACE}:*")
+        if cleanup_keys:
+            rconn.delete(*cleanup_keys)
+        rconn.close()
 
 
 @pytest.mark.asyncio
