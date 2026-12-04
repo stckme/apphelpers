@@ -1,5 +1,6 @@
 # Common helper libraries for Python Apps
 
+[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/stckme/apphelpers)
 [![PyPI](https://img.shields.io/pypi/v/apphelpers.svg)](https://pypi.python.org/pypi/apphelpers)
 [![Travis CI](https://img.shields.io/travis/scrolltech/apphelpers.svg)](https://travis-ci.org/scrolltech/apphelpers)
 [![Documentation Status](https://readthedocs.org/projects/apphelpers/badge/?version=latest)](https://apphelpers.readthedocs.io/en/latest/?badge=latest)
