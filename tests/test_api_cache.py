@@ -263,6 +263,18 @@ async def test_parameterized_bulk_delete_only_deletes_zero_hit_copies(api_cache)
     assert await fetch.stats(1) is not None
     assert await fetch.stats(2) is None
 
+    # Per-function index set stays pruned (no stale keys left behind)
+    cache, rconn = api_cache
+    idx_key = f"{TEST_NAMESPACE}:_idx_:{fetch._api_cache_spec.func_id}"
+    members = await rconn.smembers(idx_key)
+    assert members == {cache.cache_key_for(fetch, 1)}
+
+    # Deleting directly in Redis self-heals the index on next stats() call
+    await rconn.delete(cache.cache_key_for(fetch, 1))
+    summary = await fetch.stats()
+    assert summary["count"] == 0
+    assert await rconn.smembers(idx_key) == set()
+
 
 @pytest.mark.asyncio
 async def test_none_and_complex_json_types(api_cache):

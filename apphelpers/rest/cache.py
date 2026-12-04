@@ -42,17 +42,26 @@ else
 end
 """
 
-# Atomically delete the cache entry only when it has zero hits.
+# Atomically delete the cache entry only when it has zero hits (and prune index set).
 _DELETE_IF_NO_HITS_LUA = """
 if redis.call("exists", KEYS[1]) == 0 then
+    if KEYS[2] then
+        redis.call("srem", KEYS[2], KEYS[1])
+    end
     return 0
 end
 local hits = tonumber(redis.call("hget", KEYS[1], "hits") or "0")
 if hits == 0 then
-    return redis.call("del", KEYS[1])
+    local removed = redis.call("del", KEYS[1])
+    if KEYS[2] then
+        redis.call("srem", KEYS[2], KEYS[1])
+    end
+    return removed
 end
 return 0
 """
+
+_META_FIELDS = ("computed_at", "hits", "params")
 
 _PORTABLE_CONN_KEYS = (
     "host",
@@ -117,10 +126,6 @@ def _decode_str(value: Any) -> str:
     return value.decode("utf-8") if isinstance(value, bytes) else str(value)
 
 
-def _decode_hash(raw_hash: dict[Any, Any]) -> dict[str, str]:
-    return {_decode_str(k): _decode_str(v) for k, v in raw_hash.items()}
-
-
 def _deserialize_data(raw: Any) -> tuple[bool, Any]:
     if raw is None:
         return False, None
@@ -155,22 +160,18 @@ def build_cache_key(
     return f"{namespace}:{spec.func_id}:{digest}", params_json
 
 
-def _key_pattern(spec: CacheSpec, namespace: str) -> str:
-    if spec.has_parameters:
-        return f"{namespace}:{spec.func_id}:*"
-    return f"{namespace}:{spec.func_id}"
+def _index_key(spec: CacheSpec, namespace: str) -> str:
+    return f"{namespace}:_idx_:{spec.func_id}"
 
 
-def _parse_stats(key: str, raw_hash: dict[Any, Any]) -> Optional[dict[str, Any]]:
-    if not raw_hash:
+def _parse_meta(key: str, raw_values: list[Any]) -> Optional[dict[str, Any]]:
+    if len(raw_values) != 3 or raw_values[0] is None:
         return None
-    fields = _decode_hash(raw_hash)
-    if "data" not in fields or "computed_at" not in fields:
-        return None
+    computed_at_raw, hits_raw, params_raw = raw_values
     try:
-        computed_at = float(fields["computed_at"])
-        hits = int(fields.get("hits", "0"))
-        params = json.loads(fields.get("params", "{}"))
+        computed_at = float(_decode_str(computed_at_raw))
+        hits = int(_decode_str(hits_raw)) if hits_raw is not None else 0
+        params = json.loads(_decode_str(params_raw)) if params_raw is not None else {}
     except (TypeError, ValueError):
         return None
     return {
@@ -365,17 +366,52 @@ class APICache:
             return await fn(*args, **kwargs)
         return await asyncio.to_thread(fn, *args, **kwargs)
 
-    async def _awrite_entry(self, key: str, data: Any, params_json: str) -> None:
+    async def _awrite_entry(
+        self,
+        key: str,
+        data: Any,
+        params_json: str,
+        spec: Optional[CacheSpec] = None,
+    ) -> None:
         rconn = self._get_async_client()
-        await rconn.hset(
-            key,
-            mapping={
-                "data": json.dumps(data),
-                "computed_at": str(time.time()),
-                "hits": "0",
-                "params": params_json,
-            },
-        )
+        mapping = {
+            "data": json.dumps(data),
+            "computed_at": str(time.time()),
+            "hits": "0",
+            "params": params_json,
+        }
+        if spec is not None and spec.has_parameters:
+            async with rconn.pipeline(transaction=True) as pipe:
+                pipe.hset(key, mapping=mapping)
+                pipe.sadd(_index_key(spec, self.namespace), key)
+                await pipe.execute()
+        else:
+            await rconn.hset(key, mapping=mapping)
+
+    async def _aread_meta(
+        self, key: str, spec: Optional[CacheSpec] = None
+    ) -> Optional[dict[str, Any]]:
+        rconn = self._get_async_client()
+        meta = _parse_meta(key, await rconn.hmget(key, *_META_FIELDS))
+        if meta is None and spec is not None and spec.has_parameters:
+            await rconn.srem(_index_key(spec, self.namespace), key)
+        return meta
+
+    async def _adelete_key(self, key: str, spec: CacheSpec, *, force: bool) -> bool:
+        rconn = self._get_async_client()
+        idx_key = _index_key(spec, self.namespace) if spec.has_parameters else None
+        if force:
+            if idx_key is not None:
+                async with rconn.pipeline(transaction=True) as pipe:
+                    pipe.delete(key)
+                    pipe.srem(idx_key, key)
+                    removed, _ = await pipe.execute()
+                    return bool(removed)
+            return bool(await rconn.delete(key))
+
+        if idx_key is not None:
+            return bool(await rconn.eval(_DELETE_IF_NO_HITS_LUA, 2, key, idx_key))
+        return bool(await rconn.eval(_DELETE_IF_NO_HITS_LUA, 1, key))
 
     async def _ahit_and_get(self, key: str) -> tuple[bool, Any]:
         rconn = self._get_async_client()
@@ -435,7 +471,7 @@ class APICache:
                         return data
                     result = await self._acall(compute_fn, args, kwargs)
                     encoded = _to_jsonable(result)
-                    await self._awrite_entry(key, encoded, params_json)
+                    await self._awrite_entry(key, encoded, params_json, spec=spec)
                     return encoded
                 finally:
                     await self._arelease_lock(lock_key, token)
@@ -478,22 +514,17 @@ class APICache:
         key, params_json = build_cache_key(spec, args, kwargs, self.namespace)
         result = await self._acall(compute_fn, args, kwargs)
         encoded = _to_jsonable(result)
-        await self._awrite_entry(key, encoded, params_json)
+        await self._awrite_entry(key, encoded, params_json, spec=spec)
         return encoded
 
-    async def _ascan_spec_keys(self, spec: CacheSpec) -> list[str]:
+    async def _alist_spec_keys(self, spec: CacheSpec) -> list[str]:
         rconn = self._get_async_client()
         if not spec.has_parameters:
             key = f"{self.namespace}:{spec.func_id}"
             return [key] if await rconn.exists(key) else []
 
-        pattern = _key_pattern(spec, self.namespace)
-        keys: list[str] = []
-        async for raw_key in rconn.scan_iter(match=pattern):
-            key = _decode_str(raw_key)
-            if not key.endswith(":lock"):
-                keys.append(key)
-        return keys
+        members = await rconn.smembers(_index_key(spec, self.namespace))
+        return [_decode_str(member) for member in members]
 
     async def astats(
         self,
@@ -502,15 +533,13 @@ class APICache:
         kwargs: dict[str, Any],
     ) -> Optional[dict[str, Any]]:
         """Return cache hit stats for a single call or all cached copies of ``spec``."""
-        rconn = self._get_async_client()
         if args or kwargs or _can_bind(spec, args, kwargs):
             key, _ = build_cache_key(spec, args, kwargs, self.namespace)
-            return _parse_stats(key, await rconn.hgetall(key))
+            return await self._aread_meta(key, spec=spec)
 
-        keys = await self._ascan_spec_keys(spec)
         entries: list[dict[str, Any]] = []
-        for key in keys:
-            parsed = _parse_stats(key, await rconn.hgetall(key))
+        for key in await self._alist_spec_keys(spec):
+            parsed = await self._aread_meta(key, spec=spec)
             if parsed is not None:
                 entries.append(parsed)
         return {
@@ -528,36 +557,65 @@ class APICache:
         force: bool = False,
     ) -> bool | int:
         """Delete cached entry (only when ``hits == 0`` unless ``force=True``)."""
-        rconn = self._get_async_client()
         if args or kwargs or _can_bind(spec, args, kwargs):
             key, _ = build_cache_key(spec, args, kwargs, self.namespace)
-            if force:
-                return bool(await rconn.delete(key))
-            return bool(await rconn.eval(_DELETE_IF_NO_HITS_LUA, 1, key))
+            return await self._adelete_key(key, spec, force=force)
 
         deleted = 0
-        for key in await self._ascan_spec_keys(spec):
-            if force:
-                deleted += int(await rconn.delete(key))
-            else:
-                deleted += int(await rconn.eval(_DELETE_IF_NO_HITS_LUA, 1, key))
+        for key in await self._alist_spec_keys(spec):
+            deleted += int(await self._adelete_key(key, spec, force=force))
         return deleted
 
     # ------------------------------------------------------------------
     # Sync execution path (direct sync calls & Celery tasks)
     # ------------------------------------------------------------------
 
-    def _write_entry(self, key: str, data: Any, params_json: str) -> None:
+    def _write_entry(
+        self,
+        key: str,
+        data: Any,
+        params_json: str,
+        spec: Optional[CacheSpec] = None,
+    ) -> None:
         rconn = self._get_sync_client()
-        rconn.hset(
-            key,
-            mapping={
-                "data": json.dumps(data),
-                "computed_at": str(time.time()),
-                "hits": "0",
-                "params": params_json,
-            },
-        )
+        mapping = {
+            "data": json.dumps(data),
+            "computed_at": str(time.time()),
+            "hits": "0",
+            "params": params_json,
+        }
+        if spec is not None and spec.has_parameters:
+            with rconn.pipeline(transaction=True) as pipe:
+                pipe.hset(key, mapping=mapping)
+                pipe.sadd(_index_key(spec, self.namespace), key)
+                pipe.execute()
+        else:
+            rconn.hset(key, mapping=mapping)
+
+    def _read_meta(
+        self, key: str, spec: Optional[CacheSpec] = None
+    ) -> Optional[dict[str, Any]]:
+        rconn = self._get_sync_client()
+        meta = _parse_meta(key, rconn.hmget(key, *_META_FIELDS))
+        if meta is None and spec is not None and spec.has_parameters:
+            rconn.srem(_index_key(spec, self.namespace), key)
+        return meta
+
+    def _delete_key(self, key: str, spec: CacheSpec, *, force: bool) -> bool:
+        rconn = self._get_sync_client()
+        idx_key = _index_key(spec, self.namespace) if spec.has_parameters else None
+        if force:
+            if idx_key is not None:
+                with rconn.pipeline(transaction=True) as pipe:
+                    pipe.delete(key)
+                    pipe.srem(idx_key, key)
+                    removed, _ = pipe.execute()
+                    return bool(removed)
+            return bool(rconn.delete(key))
+
+        if idx_key is not None:
+            return bool(rconn.eval(_DELETE_IF_NO_HITS_LUA, 2, key, idx_key))
+        return bool(rconn.eval(_DELETE_IF_NO_HITS_LUA, 1, key))
 
     def _hit_and_get(self, key: str) -> tuple[bool, Any]:
         rconn = self._get_sync_client()
@@ -616,7 +674,7 @@ class APICache:
                         return data
                     result = compute_fn(*args, **kwargs)
                     encoded = _to_jsonable(result)
-                    self._write_entry(key, encoded, params_json)
+                    self._write_entry(key, encoded, params_json, spec=spec)
                     return encoded
                 finally:
                     self._release_lock(lock_key, token)
@@ -655,22 +713,17 @@ class APICache:
         key, params_json = build_cache_key(spec, args, kwargs, self.namespace)
         result = compute_fn(*args, **kwargs)
         encoded = _to_jsonable(result)
-        self._write_entry(key, encoded, params_json)
+        self._write_entry(key, encoded, params_json, spec=spec)
         return encoded
 
-    def _scan_spec_keys(self, spec: CacheSpec) -> list[str]:
+    def _list_spec_keys(self, spec: CacheSpec) -> list[str]:
         rconn = self._get_sync_client()
         if not spec.has_parameters:
             key = f"{self.namespace}:{spec.func_id}"
             return [key] if rconn.exists(key) else []
 
-        pattern = _key_pattern(spec, self.namespace)
-        keys: list[str] = []
-        for raw_key in rconn.scan_iter(match=pattern):
-            key = _decode_str(raw_key)
-            if not key.endswith(":lock"):
-                keys.append(key)
-        return keys
+        members = rconn.smembers(_index_key(spec, self.namespace))
+        return [_decode_str(member) for member in members]
 
     def stats(
         self,
@@ -679,15 +732,13 @@ class APICache:
         kwargs: dict[str, Any],
     ) -> Optional[dict[str, Any]]:
         """Synchronously return cache hit stats for ``spec``."""
-        rconn = self._get_sync_client()
         if args or kwargs or _can_bind(spec, args, kwargs):
             key, _ = build_cache_key(spec, args, kwargs, self.namespace)
-            return _parse_stats(key, rconn.hgetall(key))
+            return self._read_meta(key, spec=spec)
 
-        keys = self._scan_spec_keys(spec)
         entries: list[dict[str, Any]] = []
-        for key in keys:
-            parsed = _parse_stats(key, rconn.hgetall(key))
+        for key in self._list_spec_keys(spec):
+            parsed = self._read_meta(key, spec=spec)
             if parsed is not None:
                 entries.append(parsed)
         return {
@@ -705,19 +756,13 @@ class APICache:
         force: bool = False,
     ) -> bool | int:
         """Synchronously delete cached entry (only if ``hits == 0`` unless forced)."""
-        rconn = self._get_sync_client()
         if args or kwargs or _can_bind(spec, args, kwargs):
             key, _ = build_cache_key(spec, args, kwargs, self.namespace)
-            if force:
-                return bool(rconn.delete(key))
-            return bool(rconn.eval(_DELETE_IF_NO_HITS_LUA, 1, key))
+            return self._delete_key(key, spec, force=force)
 
         deleted = 0
-        for key in self._scan_spec_keys(spec):
-            if force:
-                deleted += int(rconn.delete(key))
-            else:
-                deleted += int(rconn.eval(_DELETE_IF_NO_HITS_LUA, 1, key))
+        for key in self._list_spec_keys(spec):
+            deleted += int(self._delete_key(key, spec, force=force))
         return deleted
 
     # ------------------------------------------------------------------
@@ -786,8 +831,8 @@ class APICache:
                 continue
 
             compute_fn = self._wrap_for_tick(spec, db_wrapper)
-            for key in self._scan_spec_keys(spec):
-                entry = _parse_stats(key, rconn.hgetall(key))
+            for key in self._list_spec_keys(spec):
+                entry = self._read_meta(key, spec=spec)
                 if entry is None:
                     continue
                 summary["checked"] += 1
@@ -796,7 +841,7 @@ class APICache:
                 if action == "skip":
                     continue
                 if action == "delete":
-                    if rconn.eval(_DELETE_IF_NO_HITS_LUA, 1, key):
+                    if self._delete_key(key, spec, force=False):
                         summary["deleted"] += 1
                     else:
                         summary["skipped"] += 1
@@ -810,7 +855,7 @@ class APICache:
                     continue
 
                 try:
-                    latest = _parse_stats(key, rconn.hgetall(key))
+                    latest = self._read_meta(key, spec=spec)
                     if latest is None or _decide_tick_action(spec, latest) != "rebuild":
                         summary["skipped"] += 1
                         continue
@@ -819,7 +864,7 @@ class APICache:
                         params, sort_keys=True, separators=(",", ":")
                     )
                     result = self._sync_invoke_for_tick(compute_fn, params)
-                    self._write_entry(key, _to_jsonable(result), params_json)
+                    self._write_entry(key, _to_jsonable(result), params_json, spec=spec)
                     summary["rebuilt"] += 1
                 except Exception as exc:
                     summary["errors"] += 1
@@ -847,8 +892,8 @@ class APICache:
                 continue
 
             compute_fn = self._wrap_for_tick(spec, db_wrapper)
-            for key in await self._ascan_spec_keys(spec):
-                entry = _parse_stats(key, await rconn.hgetall(key))
+            for key in await self._alist_spec_keys(spec):
+                entry = await self._aread_meta(key, spec=spec)
                 if entry is None:
                     continue
                 summary["checked"] += 1
@@ -857,7 +902,7 @@ class APICache:
                 if action == "skip":
                     continue
                 if action == "delete":
-                    if await rconn.eval(_DELETE_IF_NO_HITS_LUA, 1, key):
+                    if await self._adelete_key(key, spec, force=False):
                         summary["deleted"] += 1
                     else:
                         summary["skipped"] += 1
@@ -871,7 +916,7 @@ class APICache:
                     continue
 
                 try:
-                    latest = _parse_stats(key, await rconn.hgetall(key))
+                    latest = await self._aread_meta(key, spec=spec)
                     if latest is None or _decide_tick_action(spec, latest) != "rebuild":
                         summary["skipped"] += 1
                         continue
@@ -880,7 +925,9 @@ class APICache:
                         params, sort_keys=True, separators=(",", ":")
                     )
                     result = await self._acall(compute_fn, (), params)
-                    await self._awrite_entry(key, _to_jsonable(result), params_json)
+                    await self._awrite_entry(
+                        key, _to_jsonable(result), params_json, spec=spec
+                    )
                     summary["rebuilt"] += 1
                 except Exception as exc:
                     summary["errors"] += 1
