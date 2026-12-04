@@ -1,0 +1,604 @@
+import asyncio
+from datetime import datetime, timezone
+from enum import Enum
+import logging
+import threading
+import time
+from uuid import UUID
+
+from converge import settings
+import pytest
+import pytest_asyncio
+from redis import Redis as SyncRedis
+from redis.asyncio import Redis as AsyncRedis
+
+from apphelpers.rest import endpoint as ep
+from apphelpers.rest.cache import (
+    APICache,
+    atick,
+    build_cache_key,
+    configure_api_cache,
+    reset_api_cache,
+    tick,
+)
+
+TEST_NAMESPACE = "test_apicache_unit"
+
+
+def _redis_params():
+    return dict(
+        host=settings.SESSIONSDB_HOST,
+        port=settings.SESSIONSDB_PORT,
+        password=settings.SESSIONSDB_PASSWD,
+        db=settings.SESSIONSDB_NO,
+    )
+
+
+async def _clear_namespace(rconn: AsyncRedis, namespace: str = TEST_NAMESPACE):
+    keys = await rconn.keys(f"{namespace}:*")
+    if keys:
+        await rconn.delete(*keys)
+
+
+@pytest_asyncio.fixture
+async def api_cache():
+    rconn = AsyncRedis(**_redis_params(), decode_responses=True)
+    await rconn.ping()
+    await _clear_namespace(rconn)
+    reset_api_cache(clear_registry=True)
+
+    logger = logging.getLogger("test_api_cache")
+    logger.setLevel(logging.DEBUG)
+    cache = configure_api_cache(
+        _redis_params(),
+        debug=True,
+        logger=logger,
+        namespace=TEST_NAMESPACE,
+    )
+
+    yield cache, rconn
+
+    await cache.close()
+    reset_api_cache(clear_registry=True)
+    await _clear_namespace(rconn)
+    await rconn.aclose()
+
+
+def test_decorator_validation():
+    with pytest.raises(ValueError, match="ttl"):
+
+        @ep.cache(ttl=0)
+        def zero_ttl():
+            return 1
+
+    with pytest.raises(ValueError, match="ttl"):
+
+        @ep.cache(ttl=-5)
+        def neg_ttl():
+            return 1
+
+    with pytest.raises(ValueError, match="idle_ttl"):
+
+        @ep.cache(idle_ttl=0)
+        def bad_idle():
+            return 1
+
+    with pytest.raises(ValueError, match="lock_timeout"):
+
+        @ep.cache(lock_timeout=0)
+        def bad_lock():
+            return 1
+
+    with pytest.raises(ValueError, match="wait_timeout"):
+
+        @ep.cache(wait_timeout=-1)
+        def bad_wait():
+            return 1
+
+
+def test_unconfigured_cache_raises():
+    reset_api_cache()
+
+    @ep.cache(ttl=None)
+    def add(a, b):
+        return a + b
+
+    with pytest.raises(RuntimeError, match="not configured"):
+        add(1, 2)
+
+    with pytest.raises(RuntimeError, match="not configured"):
+        add.recompute(1, 2)
+
+    with pytest.raises(RuntimeError, match="not configured"):
+        add.stats(1, 2)
+
+    with pytest.raises(RuntimeError, match="not configured"):
+        add.delete(1, 2)
+
+
+def test_canonical_cache_keys():
+    @ep.cache(ttl=None)
+    def add(a, b=2):
+        return a + b
+
+    @ep.cache
+    def no_args():
+        return "ok"
+
+    @ep.cache(ttl=60, key_prefix="custom_prefix")
+    def with_prefix(x):
+        return x
+
+    spec_add = add._api_cache_spec
+    k1, p1 = build_cache_key(spec_add, (1, 2), {}, namespace=TEST_NAMESPACE)
+    k2, p2 = build_cache_key(spec_add, (1,), {"b": 2}, namespace=TEST_NAMESPACE)
+    k3, p3 = build_cache_key(spec_add, (), {"b": 2, "a": 1}, namespace=TEST_NAMESPACE)
+    k4, p4 = build_cache_key(spec_add, (1,), {}, namespace=TEST_NAMESPACE)
+    k_diff, _ = build_cache_key(spec_add, (1, 3), {}, namespace=TEST_NAMESPACE)
+
+    assert k1 == k2 == k3 == k4
+    assert p1 == p2 == p3 == p4 == '{"a":1,"b":2}'
+    assert k1 != k_diff
+
+    spec_no_args = no_args._api_cache_spec
+    k_no_args, p_no_args = build_cache_key(
+        spec_no_args, (), {}, namespace=TEST_NAMESPACE
+    )
+    assert k_no_args == f"{TEST_NAMESPACE}:{no_args.__module__}.{no_args.__qualname__}"
+    assert p_no_args == "{}"
+
+    spec_prefix = with_prefix._api_cache_spec
+    k_pref, _ = build_cache_key(spec_prefix, (10,), {}, namespace=TEST_NAMESPACE)
+    assert k_pref.startswith(f"{TEST_NAMESPACE}:custom_prefix:")
+
+
+@pytest.mark.asyncio
+async def test_sync_direct_call_stats_recompute_and_never_expires(api_cache):
+    cache, rconn = api_cache
+    state = {"multiplier": 1, "calls": 0}
+
+    @ep.cache(ttl=None)
+    def compute(a, b):
+        state["calls"] += 1
+        return (a + b) * state["multiplier"]
+
+    assert compute.stats(1, 2) is None
+
+    # First calls compute and initialize hits == 0
+    assert compute(1, 2) == 3
+    assert compute(10, 20) == 30
+    assert state["calls"] == 2
+    assert compute.stats(1, 2)["hits"] == 0
+    assert compute.stats(10, 20)["hits"] == 0
+
+    # Cache hits increment hit count
+    assert compute(a=1, b=2) == 3
+    assert compute(b=2, a=1) == 3
+    assert compute(10, 20) == 30
+    assert state["calls"] == 2
+    assert compute.stats(1, 2)["hits"] == 2
+    assert compute.stats(10, 20)["hits"] == 1
+
+    # Calling stats() with no args on parameterized fn summarizes all copies
+    summary = compute.stats()
+    assert summary["count"] == 2
+    assert summary["total_hits"] == 3
+
+    # Redis keys never expire (TTL == -1)
+    assert await rconn.ttl(cache.cache_key_for(compute, 1, 2)) == -1
+    assert await rconn.ttl(cache.cache_key_for(compute, 10, 20)) == -1
+
+    # recompute() updates only (1, 2) and clears its stats
+    state["multiplier"] = 10
+    assert compute.recompute(1, 2) == 30
+    assert state["calls"] == 3
+    assert compute.stats(1, 2)["hits"] == 0
+    assert compute.stats(10, 20)["hits"] == 1  # Untouched copy!
+    assert compute(1, 2) == 30
+    assert compute.stats(1, 2)["hits"] == 1
+    assert compute(10, 20) == 30
+    assert state["calls"] == 3
+
+
+@pytest.mark.asyncio
+async def test_zero_arg_stats_and_safe_delete(api_cache):
+    state = {"calls": 0}
+
+    @ep.cache(ttl=None)
+    def summary():
+        state["calls"] += 1
+        return {"calls": state["calls"]}
+
+    # Uncached
+    assert summary.stats() is None
+    assert summary.delete() is False
+
+    # First call builds cache with hits == 0
+    assert summary() == {"calls": 1}
+    st = summary.stats()
+    assert st is not None
+    assert st["hits"] == 0
+    assert st["params"] == {}
+
+    # delete() succeeds when hits == 0 and does NOT rebuild
+    assert summary.delete() is True
+    assert summary.stats() is None
+    assert state["calls"] == 1
+
+    # Rebuild on next request, then record a cache hit
+    assert summary() == {"calls": 2}
+    assert summary() == {"calls": 2}
+    assert summary.stats()["hits"] == 1
+
+    # delete() refuses to delete when hits > 0
+    assert summary.delete() is False
+    assert summary.stats()["hits"] == 1
+
+    # force=True overrides the zero-hit guard
+    assert summary.delete(force=True) is True
+    assert summary.stats() is None
+
+
+@pytest.mark.asyncio
+async def test_parameterized_bulk_delete_only_deletes_zero_hit_copies(api_cache):
+    @ep.cache(ttl=None)
+    async def fetch(item_id: int):
+        return {"id": item_id}
+
+    # Build two copies; only item 1 gets a cache hit
+    await fetch(1)
+    await fetch(1)  # hits == 1
+    await fetch(2)  # hits == 0
+
+    assert (await fetch.stats(1))["hits"] == 1
+    assert (await fetch.stats(2))["hits"] == 0
+
+    # Single-key delete respects zero-hit rule
+    assert await fetch.delete(1) is False
+    assert await fetch.stats(1) is not None
+
+    # Bulk delete() deletes only item 2 (hits == 0)
+    deleted_count = await fetch.delete()
+    assert deleted_count == 1
+    assert await fetch.stats(1) is not None
+    assert await fetch.stats(2) is None
+
+    # Per-function index set stays pruned (no stale keys left behind)
+    cache, rconn = api_cache
+    idx_key = f"{TEST_NAMESPACE}:_idx_:{fetch._api_cache_spec.func_id}"
+    members = await rconn.smembers(idx_key)
+    assert members == {cache.cache_key_for(fetch, 1)}
+
+    # Deleting directly in Redis self-heals the index on next stats() call
+    await rconn.delete(cache.cache_key_for(fetch, 1))
+    summary = await fetch.stats()
+    assert summary["count"] == 0
+    assert await rconn.smembers(idx_key) == set()
+
+
+@pytest.mark.asyncio
+async def test_none_and_complex_json_types(api_cache):
+    calls = {"none": 0, "complex": 0}
+
+    class Color(Enum):
+        RED = "red"
+
+    @ep.cache(ttl=None)
+    async def returns_none():
+        calls["none"] += 1
+        return None
+
+    @ep.cache(ttl=None)
+    async def returns_complex():
+        calls["complex"] += 1
+        return {
+            "dt": datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc),
+            "uid": UUID("12345678-1234-5678-1234-567812345678"),
+            "color": Color.RED,
+        }
+
+    assert await returns_none() is None
+    assert await returns_none() is None
+    assert calls["none"] == 1
+    assert (await returns_none.stats())["hits"] == 1
+
+    first = await returns_complex()
+    second = await returns_complex()
+    assert first == second
+    assert first["color"] == "red"
+    assert first["uid"] == "12345678-1234-5678-1234-567812345678"
+    assert calls["complex"] == 1
+
+
+@pytest.mark.asyncio
+async def test_atick_rebuilds_active_entries_and_deletes_unused_entries(api_cache):
+    state = {"version": 1, "calls": 0}
+
+    @ep.cache(ttl=0.1)
+    async def report(kind: str):
+        state["calls"] += 1
+        return {"kind": kind, "version": state["version"]}
+
+    @ep.cache(ttl=None)
+    async def static_cfg():
+        return {"env": "prod"}
+
+    @ep.cache(ttl=None, idle_ttl=0.1)
+    async def idle_opt():
+        return {"temp": True}
+
+    # Build active ("sales": 1 hit), unused ("unused": 0 hits), static, and idle_opt
+    assert await report("sales") == {"kind": "sales", "version": 1}
+    assert await report("sales") == {"kind": "sales", "version": 1}  # hits == 1
+    assert await report("unused") == {"kind": "unused", "version": 1}  # hits == 0
+    assert await static_cfg() == {"env": "prod"}
+    assert await idle_opt() == {"temp": True}
+
+    # Before TTL elapses: tick does nothing
+    early = await atick()
+    assert early["rebuilt"] == 0
+    assert early["deleted"] == 0
+
+    # After TTL elapses:
+    # - "sales" (hits == 1) is rebuilt and its hits reset to 0
+    # - "unused" (hits == 0) is auto-deleted without rebuilding
+    # - static_cfg (ttl=None, idle_ttl=None) is untouched
+    # - idle_opt (ttl=None, idle_ttl=0.1, hits == 0) is auto-deleted
+    await asyncio.sleep(0.15)
+    state["version"] = 2
+
+    # Request arriving before tick still gets cached value immediately (Option 2)
+    assert await report("sales") == {"kind": "sales", "version": 1}
+    assert (await report.stats("sales"))["hits"] == 2
+
+    res = await atick()
+    assert res["rebuilt"] == 1
+    assert res["deleted"] == 2
+    assert res["errors"] == 0
+
+    assert (await report.stats("sales"))["hits"] == 0
+    assert await report.stats("unused") is None
+    assert await static_cfg.stats() is not None
+    assert await idle_opt.stats() is None
+    assert await report("sales") == {"kind": "sales", "version": 2}
+
+    # Next cycle with zero hits on "sales" auto-deletes it too!
+    await report.recompute("sales")  # reset hits to 0
+    await asyncio.sleep(0.15)
+    res2 = await atick()
+    assert res2["deleted"] == 1
+    assert await report.stats("sales") is None
+
+
+def test_sync_tick_for_celery_handles_sync_async_and_db_wrapper():
+    rconn_params = _redis_params()
+    rconn = SyncRedis(**rconn_params, decode_responses=True)
+    existing_keys = rconn.keys(f"{TEST_NAMESPACE}:*")
+    if existing_keys:
+        rconn.delete(*existing_keys)
+    reset_api_cache(clear_registry=True)
+
+    wrapped_calls = {"count": 0}
+    state = {"v": 1}
+
+    def dummy_db_wrapper(fn):
+        if asyncio.iscoroutinefunction(fn):
+
+            async def async_tx(*a, **kw):
+                wrapped_calls["count"] += 1
+                return await fn(*a, **kw)
+
+            return async_tx
+
+        def sync_tx(*a, **kw):
+            wrapped_calls["count"] += 1
+            return fn(*a, **kw)
+
+        return sync_tx
+
+    cache = configure_api_cache(
+        rconn_params,
+        namespace=TEST_NAMESPACE,
+        db_wrapper=dummy_db_wrapper,
+    )
+
+    try:
+
+        @ep.cache(ttl=0.1)
+        def sync_fn(x: int):
+            return {"x": x, "v": state["v"]}
+
+        @ep.cache(ttl=0.1)
+        async def async_fn(y: int):
+            return {"y": y, "v": state["v"]}
+
+        assert sync_fn(1) == {"x": 1, "v": 1}
+        assert sync_fn(1) == {"x": 1, "v": 1}  # hit
+        assert asyncio.run(async_fn(2)) == {"y": 2, "v": 1}
+        assert asyncio.run(async_fn(2)) == {"y": 2, "v": 1}  # hit
+
+        time.sleep(0.15)
+        state["v"] = 2
+
+        summary = tick()
+        assert summary["rebuilt"] == 2
+        assert summary["errors"] == 0
+        assert wrapped_calls["count"] == 2
+
+        assert sync_fn(1) == {"x": 1, "v": 2}
+        assert asyncio.run(async_fn(2)) == {"y": 2, "v": 2}
+    finally:
+        asyncio.run(cache.close())
+        reset_api_cache(clear_registry=True)
+        cleanup_keys = rconn.keys(f"{TEST_NAMESPACE}:*")
+        if cleanup_keys:
+            rconn.delete(*cleanup_keys)
+        rconn.close()
+
+
+@pytest.mark.asyncio
+async def test_atick_preserves_cache_on_rebuild_error(api_cache):
+    state = {"fail": False}
+
+    @ep.cache(ttl=0.1)
+    async def flaky():
+        if state["fail"]:
+            raise RuntimeError("db error")
+        return "good"
+
+    assert await flaky() == "good"
+    assert await flaky() == "good"  # hits == 1
+
+    await asyncio.sleep(0.15)
+    state["fail"] = True
+
+    res = await atick()
+    assert res["errors"] == 1
+    assert res["rebuilt"] == 0
+    # Last-known-good value remains intact
+    assert await flaky() == "good"
+
+
+@pytest.mark.asyncio
+async def test_async_cold_miss_singleflight_wait(api_cache):
+    calls = {"count": 0}
+
+    @ep.cache(ttl=None)
+    async def slow_compute(x: int):
+        calls["count"] += 1
+        await asyncio.sleep(0.15)
+        return x * 2
+
+    results = await asyncio.gather(*(slow_compute(21) for _ in range(6)))
+    assert results == [42] * 6
+    assert calls["count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_sync_cold_miss_singleflight_wait(api_cache):
+    calls = {"count": 0}
+    lock = threading.Lock()
+
+    @ep.cache(ttl=None)
+    def slow_sync(x: int):
+        with lock:
+            calls["count"] += 1
+        time.sleep(0.15)
+        return x * 3
+
+    results: list[int] = []
+    errors: list[Exception] = []
+
+    def worker():
+        try:
+            results.append(slow_sync(10))
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(5)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert not errors
+    assert results == [30] * 5
+    assert calls["count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_cross_process_wait_and_timeout(api_cache):
+    cache, rconn = api_cache
+    calls = {"count": 0}
+
+    @ep.cache(ttl=None, wait_timeout=2.0)
+    async def remote_computed(k: str):
+        calls["count"] += 1
+        return f"local:{k}"
+
+    key = cache.cache_key_for(remote_computed, "abc")
+    lock_key = f"{key}:lock"
+    await rconn.set(lock_key, "other-worker-token", nx=True, px=5000)
+
+    async def remote_worker():
+        await asyncio.sleep(0.15)
+        await cache._awrite_entry(key, "remote:abc", '{"k":"abc"}')
+        await rconn.delete(lock_key)
+
+    producer = asyncio.create_task(remote_worker())
+    result = await remote_computed("abc")
+    await producer
+    assert result == "remote:abc"
+    assert calls["count"] == 0
+
+    @ep.cache(ttl=None, wait_timeout=0.15)
+    async def stuck_fn():
+        return "never"
+
+    skey = cache.cache_key_for(stuck_fn)
+    await rconn.set(f"{skey}:lock", "stuck-token", nx=True, px=5000)
+    with pytest.raises(TimeoutError):
+        await stuck_fn()
+
+
+@pytest.mark.asyncio
+async def test_debug_logs_and_prints_cache_hits(api_cache, capsys, caplog):
+    cache, _ = api_cache
+
+    @ep.cache(ttl=60)
+    async def greet(name: str):
+        return f"hello {name}"
+
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger="test_api_cache"):
+        assert await greet("alice") == "hello alice"
+    out = capsys.readouterr().out
+    assert "[APICache HIT]" not in out
+    assert not any("[APICache HIT]" in rec.message for rec in caplog.records)
+
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger="test_api_cache"):
+        assert await greet("alice") == "hello alice"
+    out = capsys.readouterr().out
+    assert "[APICache HIT]" in out
+    assert "greet" in out
+    assert any("[APICache HIT]" in rec.message for rec in caplog.records)
+
+    cache.debug = False
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG, logger="test_api_cache"):
+        assert await greet("alice") == "hello alice"
+    out = capsys.readouterr().out
+    assert out == ""
+    assert not caplog.records
+
+
+@pytest.mark.asyncio
+async def test_accepts_existing_redis_client():
+    rconn = AsyncRedis(**_redis_params(), decode_responses=True)
+    ns = f"{TEST_NAMESPACE}_client"
+    await _clear_namespace(rconn, ns)
+    cache = APICache(rconn, namespace=ns)
+
+    @ep.cache(ttl=None)
+    async def ping_async():
+        return "pong"
+
+    @ep.cache(ttl=None)
+    def ping_sync(n: int):
+        return n + 1
+
+    try:
+        res = await cache.aget_or_compute(
+            ping_async._api_cache_spec, ping_async.__wrapped__, (), {}
+        )
+        assert res == "pong"
+        sync_res = cache.get_or_compute(
+            ping_sync._api_cache_spec, ping_sync.__wrapped__, (41,), {}
+        )
+        assert sync_res == 42
+    finally:
+        await cache.close()
+        assert await rconn.ping() is True
+        await _clear_namespace(rconn, ns)
+        await rconn.aclose()
