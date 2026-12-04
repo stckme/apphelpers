@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import wraps
 import hashlib
@@ -11,7 +10,7 @@ import logging
 import secrets
 import threading
 import time
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 try:
     from fastapi.encoders import jsonable_encoder as _fastapi_jsonable_encoder
@@ -33,103 +32,27 @@ else
 end
 """
 
+# Atomically increment hit count and return cached payload only if the entry exists.
+_HIT_AND_GET_LUA = """
+if redis.call("hexists", KEYS[1], "data") == 1 then
+    redis.call("hincrby", KEYS[1], "hits", 1)
+    return redis.call("hget", KEYS[1], "data")
+else
+    return nil
+end
+"""
 
-@dataclass(frozen=True)
-class CacheSpec:
-    """Configuration attached to a function decorated with ``@ep.cache``."""
-
-    func: Callable[..., Any]
-    ttl: Optional[float] = None
-    key_prefix: Optional[str] = None
-    lock_timeout: float = DEFAULT_LOCK_TIMEOUT
-    wait_timeout: float = DEFAULT_WAIT_TIMEOUT
-
-    def __post_init__(self) -> None:
-        if self.ttl is not None and self.ttl <= 0:
-            raise ValueError("ttl must be a positive number of seconds or None")
-        if self.lock_timeout <= 0:
-            raise ValueError("lock_timeout must be positive")
-        if self.wait_timeout <= 0:
-            raise ValueError("wait_timeout must be positive")
-
-
-@dataclass(frozen=True)
-class _CacheEntry:
-    data: Any
-    computed_at: float
-
-    def is_stale(self, ttl: Optional[float], now: Optional[float] = None) -> bool:
-        if ttl is None:
-            return False
-        current = time.time() if now is None else now
-        return (current - self.computed_at) >= ttl
-
-
-@dataclass(frozen=True)
-class _RefreshTarget:
-    spec: CacheSpec
-    compute_fn: Callable[..., Any]
-    args: tuple[Any, ...]
-    kwargs: dict[str, Any]
-    cache_key: str
-    interval: float
-
-
-def _to_jsonable(value: Any) -> Any:
-    if _fastapi_jsonable_encoder is not None:
-        return _fastapi_jsonable_encoder(value)
-    return value
-
-
-def _serialize_entry(data: Any, computed_at: float) -> str:
-    return json.dumps({"data": data, "computed_at": computed_at})
-
-
-def _deserialize_entry(raw: Any) -> Optional[_CacheEntry]:
-    if raw is None:
-        return None
-    if isinstance(raw, bytes):
-        raw = raw.decode("utf-8")
-    try:
-        payload = json.loads(raw)
-    except (TypeError, ValueError):
-        return None
-    if (
-        not isinstance(payload, dict)
-        or "data" not in payload
-        or "computed_at" not in payload
-    ):
-        return None
-    try:
-        computed_at = float(payload["computed_at"])
-    except (TypeError, ValueError):
-        return None
-    return _CacheEntry(data=payload["data"], computed_at=computed_at)
-
-
-def build_cache_key(
-    spec: CacheSpec,
-    args: tuple[Any, ...],
-    kwargs: dict[str, Any],
-    namespace: str = DEFAULT_KEY_PREFIX,
-) -> str:
-    """Build a deterministic Redis key from a function and its canonical arguments."""
-    func_id = spec.key_prefix or f"{spec.func.__module__}.{spec.func.__qualname__}"
-    sig = inspect.signature(spec.func)
-    bound = sig.bind(*args, **kwargs)
-    bound.apply_defaults()
-
-    if not bound.arguments:
-        return f"{namespace}:{func_id}"
-
-    canonical = json.dumps(
-        _to_jsonable(dict(bound.arguments)),
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
-    return f"{namespace}:{func_id}:{digest}"
-
+# Atomically delete the cache entry only when it has zero hits.
+_DELETE_IF_NO_HITS_LUA = """
+if redis.call("exists", KEYS[1]) == 0 then
+    return 0
+end
+local hits = tonumber(redis.call("hget", KEYS[1], "hits") or "0")
+if hits == 0 then
+    return redis.call("del", KEYS[1])
+end
+return 0
+"""
 
 _PORTABLE_CONN_KEYS = (
     "host",
@@ -154,6 +77,111 @@ _PORTABLE_CONN_KEYS = (
 )
 
 
+@dataclass(frozen=True)
+class CacheSpec:
+    """Configuration attached to a function decorated with ``@ep.cache``."""
+
+    func: Callable[..., Any]
+    ttl: Optional[float] = None
+    idle_ttl: Optional[float] = None
+    key_prefix: Optional[str] = None
+    lock_timeout: float = DEFAULT_LOCK_TIMEOUT
+    wait_timeout: float = DEFAULT_WAIT_TIMEOUT
+
+    def __post_init__(self) -> None:
+        if self.ttl is not None and self.ttl <= 0:
+            raise ValueError("ttl must be a positive number of seconds or None")
+        if self.idle_ttl is not None and self.idle_ttl <= 0:
+            raise ValueError("idle_ttl must be a positive number of seconds or None")
+        if self.lock_timeout <= 0:
+            raise ValueError("lock_timeout must be positive")
+        if self.wait_timeout <= 0:
+            raise ValueError("wait_timeout must be positive")
+
+    @property
+    def func_id(self) -> str:
+        return self.key_prefix or f"{self.func.__module__}.{self.func.__qualname__}"
+
+    @property
+    def has_parameters(self) -> bool:
+        return bool(inspect.signature(self.func).parameters)
+
+
+def _to_jsonable(value: Any) -> Any:
+    if _fastapi_jsonable_encoder is not None:
+        return _fastapi_jsonable_encoder(value)
+    return value
+
+
+def _decode_str(value: Any) -> str:
+    return value.decode("utf-8") if isinstance(value, bytes) else str(value)
+
+
+def _decode_hash(raw_hash: dict[Any, Any]) -> dict[str, str]:
+    return {_decode_str(k): _decode_str(v) for k, v in raw_hash.items()}
+
+
+def _deserialize_data(raw: Any) -> tuple[bool, Any]:
+    if raw is None:
+        return False, None
+    try:
+        return True, json.loads(_decode_str(raw))
+    except (TypeError, ValueError):
+        return False, None
+
+
+def _bind_canonical_params(
+    spec: CacheSpec, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> dict[str, Any]:
+    sig = inspect.signature(spec.func)
+    bound = sig.bind(*args, **kwargs)
+    bound.apply_defaults()
+    return _to_jsonable(dict(bound.arguments))
+
+
+def build_cache_key(
+    spec: CacheSpec,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    namespace: str = DEFAULT_KEY_PREFIX,
+) -> tuple[str, str]:
+    """Return ``(redis_key, canonical_params_json)`` for a function call."""
+    params = _bind_canonical_params(spec, args, kwargs)
+    params_json = json.dumps(params, sort_keys=True, separators=(",", ":"))
+    if not params:
+        return f"{namespace}:{spec.func_id}", params_json
+
+    digest = hashlib.sha256(params_json.encode("utf-8")).hexdigest()[:16]
+    return f"{namespace}:{spec.func_id}:{digest}", params_json
+
+
+def _key_pattern(spec: CacheSpec, namespace: str) -> str:
+    if spec.has_parameters:
+        return f"{namespace}:{spec.func_id}:*"
+    return f"{namespace}:{spec.func_id}"
+
+
+def _parse_stats(key: str, raw_hash: dict[Any, Any]) -> Optional[dict[str, Any]]:
+    if not raw_hash:
+        return None
+    fields = _decode_hash(raw_hash)
+    if "data" not in fields or "computed_at" not in fields:
+        return None
+    try:
+        computed_at = float(fields["computed_at"])
+        hits = int(fields.get("hits", "0"))
+        params = json.loads(fields.get("params", "{}"))
+    except (TypeError, ValueError):
+        return None
+    return {
+        "key": key,
+        "hits": hits,
+        "computed_at": computed_at,
+        "age": max(0.0, time.time() - computed_at),
+        "params": params,
+    }
+
+
 def _extract_conn_kwargs(client: Any) -> dict[str, Any]:
     pool = getattr(client, "connection_pool", None)
     kwargs = getattr(pool, "connection_kwargs", None)
@@ -170,13 +198,44 @@ def _extract_conn_kwargs(client: Any) -> dict[str, Any]:
     return params
 
 
-class APICache:
-    """Redis-backed Stale-While-Revalidate cache for FastAPI endpoints and functions.
+def _decide_tick_action(spec: CacheSpec, entry: dict[str, Any]) -> str:
+    """Return ``'rebuild'``, ``'delete'``, or ``'skip'`` for a cached entry."""
+    if spec.ttl is None:
+        if (
+            spec.idle_ttl is not None
+            and entry["age"] >= spec.idle_ttl
+            and entry["hits"] == 0
+        ):
+            return "delete"
+        return "skip"
 
-    Stored entries never expire in Redis. When ``ttl`` is configured, reads past
-    ``ttl`` immediately serve the cached response while triggering a single
-    lock-guarded background recomputation. On a cold miss, concurrent callers
-    wait for the single in-flight computation instead of stampeding the backend.
+    if entry["age"] < spec.ttl:
+        return "skip"
+    return "delete" if entry["hits"] == 0 else "rebuild"
+
+
+def _can_bind(spec: CacheSpec, args: tuple[Any, ...], kwargs: dict[str, Any]) -> bool:
+    try:
+        inspect.signature(spec.func).bind(*args, **kwargs)
+        return True
+    except TypeError:
+        return False
+
+
+class APICache:
+    """Redis-backed API response cache with hit stats, safe delete, and periodic tick.
+
+    - Responses are stored as Redis Hashes (``data``, ``computed_at``, ``hits``,
+      ``params``) with **no Redis TTL** so stored entries never expire.
+    - First request builds the cache lazily under a distributed single-flight lock;
+      concurrent callers wait until the response is available.
+    - Subsequent hits atomically increment ``hits`` and return the cached JSON.
+    - ``func.recompute(*args, **kwargs)`` forces an immediate rebuild and clears stats.
+    - ``func.stats(*args, **kwargs)`` inspects hit stats and entry metadata.
+    - ``func.delete(*args, **kwargs)`` deletes an entry only when ``hits == 0``.
+    - ``tick()`` / ``atick()`` (intended for a periodic Celery Beat task) checks all
+      registered ``@ep.cache`` functions: entries past ``ttl`` are rebuilt when
+      ``hits > 0`` (clearing stats) or auto-deleted when ``hits == 0``.
     """
 
     def __init__(
@@ -186,13 +245,16 @@ class APICache:
         debug: bool = False,
         logger: Optional[logging.Logger] = None,
         namespace: str = DEFAULT_KEY_PREFIX,
+        db_wrapper: Optional[Callable[[Callable[..., Any]], Callable[..., Any]]] = None,
     ) -> None:
         self.debug = debug
         self.logger = logger
         self.namespace = namespace
+        self.db_wrapper = db_wrapper
 
         self._conn_params: Optional[dict[str, Any]] = None
         self._async_client: Any = None
+        self._async_client_loop: Optional[asyncio.AbstractEventLoop] = None
         self._sync_client: Any = None
         self._owns_async_client = False
         self._owns_sync_client = False
@@ -204,21 +266,10 @@ class APICache:
 
         self._compute_fns: dict[Callable[..., Any], Callable[..., Any]] = {}
 
-        # Async coordination state
+        # In-process cold-miss single-flight events
         self._async_inflight: dict[str, asyncio.Event] = {}
-        self._async_refreshing: set[str] = set()
-        self._background_tasks: set[asyncio.Task[Any]] = set()
-
-        # Sync coordination state
         self._sync_lock = threading.Lock()
         self._sync_inflight: dict[str, threading.Event] = {}
-        self._sync_refreshing: set[str] = set()
-
-        # Periodic refresher state
-        self._refresh_targets: dict[str, _RefreshTarget] = {}
-        self._periodic_task: Optional[asyncio.Task[Any]] = None
-        self._periodic_wakeup: Optional[asyncio.Event] = None
-        self._periodic_stop: Optional[asyncio.Event] = None
 
     def _register_existing_client(self, client: Any) -> None:
         from redis import Redis as SyncRedis
@@ -235,6 +286,20 @@ class APICache:
             )
 
     def _get_async_client(self) -> Any:
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        if (
+            self._async_client is not None
+            and self._owns_async_client
+            and running_loop is not None
+            and self._async_client_loop is not running_loop
+        ):
+            self._async_client = None
+            self._async_client_loop = None
+
         if self._async_client is None:
             from redis.asyncio import Redis as AsyncRedis
 
@@ -245,6 +310,7 @@ class APICache:
             )
             params.setdefault("decode_responses", True)
             self._async_client = AsyncRedis(**params)
+            self._async_client_loop = running_loop
             self._owns_async_client = True
         return self._async_client
 
@@ -268,14 +334,10 @@ class APICache:
         """Bind a framework-wrapped compute callable (e.g. with DB transaction)."""
         self._compute_fns[spec.func] = compute_fn
 
-    def _resolve_compute_fn(self, spec: CacheSpec) -> Callable[..., Any]:
-        return self._compute_fns.get(spec.func, spec.func)
-
-    def _log_hit(self, func_name: str, key: str, *, stale: bool = False) -> None:
+    def _log_hit(self, func_name: str, key: str) -> None:
         if not self.debug:
             return
-        status = "STALE HIT" if stale else "HIT"
-        message = f"[APICache {status}] {func_name} ({key})"
+        message = f"[APICache HIT] {func_name} ({key})"
         if self.logger is not None:
             self.logger.debug(message)
         print(message)
@@ -289,10 +351,11 @@ class APICache:
     def cache_key_for(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> str:
         """Return the Redis key that ``func(*args, **kwargs)`` maps to."""
         spec = _require_cache_spec(func)
-        return build_cache_key(spec, args, kwargs, self.namespace)
+        key, _ = build_cache_key(spec, args, kwargs, self.namespace)
+        return key
 
     # ------------------------------------------------------------------
-    # Async execution path (FastAPI routes, async functions, precompute)
+    # Async execution path (FastAPI routes & async functions)
     # ------------------------------------------------------------------
 
     async def _acall(
@@ -302,9 +365,22 @@ class APICache:
             return await fn(*args, **kwargs)
         return await asyncio.to_thread(fn, *args, **kwargs)
 
-    async def _aset_entry(self, key: str, data: Any) -> None:
+    async def _awrite_entry(self, key: str, data: Any, params_json: str) -> None:
         rconn = self._get_async_client()
-        await rconn.set(key, _serialize_entry(data, time.time()))
+        await rconn.hset(
+            key,
+            mapping={
+                "data": json.dumps(data),
+                "computed_at": str(time.time()),
+                "hits": "0",
+                "params": params_json,
+            },
+        )
+
+    async def _ahit_and_get(self, key: str) -> tuple[bool, Any]:
+        rconn = self._get_async_client()
+        raw = await rconn.eval(_HIT_AND_GET_LUA, 1, key)
+        return _deserialize_data(raw)
 
     async def _arelease_lock(self, lock_key: str, token: str) -> None:
         rconn = self._get_async_client()
@@ -320,25 +396,23 @@ class APICache:
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> Any:
-        """Return cached value (triggering SWR if stale) or compute on cold miss."""
-        rconn = self._get_async_client()
-        key = build_cache_key(spec, args, kwargs, self.namespace)
-        entry = _deserialize_entry(await rconn.get(key))
+        """Return cached value (incrementing hit stats) or compute on cold miss."""
+        key, params_json = build_cache_key(spec, args, kwargs, self.namespace)
+        found, data = await self._ahit_and_get(key)
+        if found:
+            self._log_hit(spec.func.__qualname__, key)
+            return data
 
-        if entry is not None:
-            stale = entry.is_stale(spec.ttl)
-            self._log_hit(spec.func.__qualname__, key, stale=stale)
-            if stale:
-                self._schedule_async_refresh(spec, compute_fn, key, args, kwargs)
-            return entry.data
-
-        return await self._acompute_with_lock(spec, compute_fn, key, args, kwargs)
+        return await self._acompute_with_lock(
+            spec, compute_fn, key, params_json, args, kwargs
+        )
 
     async def _acompute_with_lock(
         self,
         spec: CacheSpec,
         compute_fn: Callable[..., Any],
         key: str,
+        params_json: str,
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> Any:
@@ -355,12 +429,13 @@ class APICache:
                 event = asyncio.Event()
                 self._async_inflight[key] = event
                 try:
-                    existing = _deserialize_entry(await rconn.get(key))
-                    if existing is not None:
-                        return existing.data
+                    found, data = await self._ahit_and_get(key)
+                    if found:
+                        self._log_hit(spec.func.__qualname__, key)
+                        return data
                     result = await self._acall(compute_fn, args, kwargs)
                     encoded = _to_jsonable(result)
-                    await self._aset_entry(key, encoded)
+                    await self._awrite_entry(key, encoded, params_json)
                     return encoded
                 finally:
                     await self._arelease_lock(lock_key, token)
@@ -387,68 +462,10 @@ class APICache:
                 await asyncio.sleep(min(remaining, poll_interval))
                 poll_interval = min(poll_interval * 1.5, MAX_WAIT_POLL_INTERVAL)
 
-            existing = _deserialize_entry(await rconn.get(key))
-            if existing is not None:
-                return existing.data
-
-    def _track_task(self, task: asyncio.Task[Any]) -> None:
-        self._background_tasks.add(task)
-        task.add_done_callback(self._background_tasks.discard)
-
-    def _schedule_async_refresh(
-        self,
-        spec: CacheSpec,
-        compute_fn: Callable[..., Any],
-        key: str,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-        *,
-        staleness_ttl: Optional[float] = None,
-    ) -> None:
-        if key in self._async_refreshing:
-            return
-        self._async_refreshing.add(key)
-        effective_ttl = spec.ttl if staleness_ttl is None else staleness_ttl
-        task = asyncio.create_task(
-            self._arun_background_refresh(
-                spec, compute_fn, key, args, kwargs, effective_ttl
-            )
-        )
-        self._track_task(task)
-
-    async def _arun_background_refresh(
-        self,
-        spec: CacheSpec,
-        compute_fn: Callable[..., Any],
-        key: str,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-        effective_ttl: Optional[float],
-    ) -> None:
-        rconn = self._get_async_client()
-        lock_key = f"{key}:lock"
-        lock_px = max(1, int(spec.lock_timeout * 1000))
-        token = secrets.token_hex(16)
-        try:
-            acquired = await rconn.set(lock_key, token, nx=True, px=lock_px)
-            if not acquired:
-                return
-            try:
-                existing = _deserialize_entry(await rconn.get(key))
-                if existing is not None and not existing.is_stale(effective_ttl):
-                    return
-                result = await self._acall(compute_fn, args, kwargs)
-                await self._aset_entry(key, _to_jsonable(result))
-            finally:
-                await self._arelease_lock(lock_key, token)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            self._log_error(
-                f"Background refresh failed for {spec.func.__qualname__} ({key}): {exc}"
-            )
-        finally:
-            self._async_refreshing.discard(key)
+            found, data = await self._ahit_and_get(key)
+            if found:
+                self._log_hit(spec.func.__qualname__, key)
+                return data
 
     async def arecompute(
         self,
@@ -457,20 +474,95 @@ class APICache:
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> Any:
-        """Immediately execute ``compute_fn`` and overwrite the cached value."""
-        key = build_cache_key(spec, args, kwargs, self.namespace)
+        """Immediately execute ``compute_fn``, overwrite cache, and clear hit stats."""
+        key, params_json = build_cache_key(spec, args, kwargs, self.namespace)
         result = await self._acall(compute_fn, args, kwargs)
         encoded = _to_jsonable(result)
-        await self._aset_entry(key, encoded)
+        await self._awrite_entry(key, encoded, params_json)
         return encoded
 
+    async def _ascan_spec_keys(self, spec: CacheSpec) -> list[str]:
+        rconn = self._get_async_client()
+        if not spec.has_parameters:
+            key = f"{self.namespace}:{spec.func_id}"
+            return [key] if await rconn.exists(key) else []
+
+        pattern = _key_pattern(spec, self.namespace)
+        keys: list[str] = []
+        async for raw_key in rconn.scan_iter(match=pattern):
+            key = _decode_str(raw_key)
+            if not key.endswith(":lock"):
+                keys.append(key)
+        return keys
+
+    async def astats(
+        self,
+        spec: CacheSpec,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Optional[dict[str, Any]]:
+        """Return cache hit stats for a single call or all cached copies of ``spec``."""
+        rconn = self._get_async_client()
+        if args or kwargs or _can_bind(spec, args, kwargs):
+            key, _ = build_cache_key(spec, args, kwargs, self.namespace)
+            return _parse_stats(key, await rconn.hgetall(key))
+
+        keys = await self._ascan_spec_keys(spec)
+        entries: list[dict[str, Any]] = []
+        for key in keys:
+            parsed = _parse_stats(key, await rconn.hgetall(key))
+            if parsed is not None:
+                entries.append(parsed)
+        return {
+            "total_hits": sum(entry["hits"] for entry in entries),
+            "count": len(entries),
+            "entries": entries,
+        }
+
+    async def adelete(
+        self,
+        spec: CacheSpec,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        *,
+        force: bool = False,
+    ) -> bool | int:
+        """Delete cached entry (only when ``hits == 0`` unless ``force=True``)."""
+        rconn = self._get_async_client()
+        if args or kwargs or _can_bind(spec, args, kwargs):
+            key, _ = build_cache_key(spec, args, kwargs, self.namespace)
+            if force:
+                return bool(await rconn.delete(key))
+            return bool(await rconn.eval(_DELETE_IF_NO_HITS_LUA, 1, key))
+
+        deleted = 0
+        for key in await self._ascan_spec_keys(spec):
+            if force:
+                deleted += int(await rconn.delete(key))
+            else:
+                deleted += int(await rconn.eval(_DELETE_IF_NO_HITS_LUA, 1, key))
+        return deleted
+
     # ------------------------------------------------------------------
-    # Sync execution path (direct calls to sync functions & recompute)
+    # Sync execution path (direct sync calls & Celery tasks)
     # ------------------------------------------------------------------
 
-    def _set_entry(self, key: str, data: Any) -> None:
+    def _write_entry(self, key: str, data: Any, params_json: str) -> None:
         rconn = self._get_sync_client()
-        rconn.set(key, _serialize_entry(data, time.time()))
+        rconn.hset(
+            key,
+            mapping={
+                "data": json.dumps(data),
+                "computed_at": str(time.time()),
+                "hits": "0",
+                "params": params_json,
+            },
+        )
+
+    def _hit_and_get(self, key: str) -> tuple[bool, Any]:
+        rconn = self._get_sync_client()
+        raw = rconn.eval(_HIT_AND_GET_LUA, 1, key)
+        return _deserialize_data(raw)
 
     def _release_lock(self, lock_key: str, token: str) -> None:
         rconn = self._get_sync_client()
@@ -486,25 +578,21 @@ class APICache:
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> Any:
-        """Synchronous counterpart to ``aget_or_compute`` for direct sync calls."""
-        rconn = self._get_sync_client()
-        key = build_cache_key(spec, args, kwargs, self.namespace)
-        entry = _deserialize_entry(rconn.get(key))
+        """Synchronous counterpart to ``aget_or_compute``."""
+        key, params_json = build_cache_key(spec, args, kwargs, self.namespace)
+        found, data = self._hit_and_get(key)
+        if found:
+            self._log_hit(spec.func.__qualname__, key)
+            return data
 
-        if entry is not None:
-            stale = entry.is_stale(spec.ttl)
-            self._log_hit(spec.func.__qualname__, key, stale=stale)
-            if stale:
-                self._schedule_sync_refresh(spec, compute_fn, key, args, kwargs)
-            return entry.data
-
-        return self._compute_with_lock(spec, compute_fn, key, args, kwargs)
+        return self._compute_with_lock(spec, compute_fn, key, params_json, args, kwargs)
 
     def _compute_with_lock(
         self,
         spec: CacheSpec,
         compute_fn: Callable[..., Any],
         key: str,
+        params_json: str,
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> Any:
@@ -522,12 +610,13 @@ class APICache:
                 with self._sync_lock:
                     self._sync_inflight[key] = event
                 try:
-                    existing = _deserialize_entry(rconn.get(key))
-                    if existing is not None:
-                        return existing.data
+                    found, data = self._hit_and_get(key)
+                    if found:
+                        self._log_hit(spec.func.__qualname__, key)
+                        return data
                     result = compute_fn(*args, **kwargs)
                     encoded = _to_jsonable(result)
-                    self._set_entry(key, encoded)
+                    self._write_entry(key, encoded, params_json)
                     return encoded
                 finally:
                     self._release_lock(lock_key, token)
@@ -550,61 +639,10 @@ class APICache:
                 time.sleep(min(remaining, poll_interval))
                 poll_interval = min(poll_interval * 1.5, MAX_WAIT_POLL_INTERVAL)
 
-            existing = _deserialize_entry(rconn.get(key))
-            if existing is not None:
-                return existing.data
-
-    def _schedule_sync_refresh(
-        self,
-        spec: CacheSpec,
-        compute_fn: Callable[..., Any],
-        key: str,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-    ) -> None:
-        with self._sync_lock:
-            if key in self._sync_refreshing:
-                return
-            self._sync_refreshing.add(key)
-
-        thread = threading.Thread(
-            target=self._run_sync_background_refresh,
-            args=(spec, compute_fn, key, args, kwargs),
-            daemon=True,
-        )
-        thread.start()
-
-    def _run_sync_background_refresh(
-        self,
-        spec: CacheSpec,
-        compute_fn: Callable[..., Any],
-        key: str,
-        args: tuple[Any, ...],
-        kwargs: dict[str, Any],
-    ) -> None:
-        rconn = self._get_sync_client()
-        lock_key = f"{key}:lock"
-        lock_px = max(1, int(spec.lock_timeout * 1000))
-        token = secrets.token_hex(16)
-        try:
-            acquired = rconn.set(lock_key, token, nx=True, px=lock_px)
-            if not acquired:
-                return
-            try:
-                existing = _deserialize_entry(rconn.get(key))
-                if existing is not None and not existing.is_stale(spec.ttl):
-                    return
-                result = compute_fn(*args, **kwargs)
-                self._set_entry(key, _to_jsonable(result))
-            finally:
-                self._release_lock(lock_key, token)
-        except Exception as exc:
-            self._log_error(
-                f"Background refresh failed for {spec.func.__qualname__} ({key}): {exc}"
-            )
-        finally:
-            with self._sync_lock:
-                self._sync_refreshing.discard(key)
+            found, data = self._hit_and_get(key)
+            if found:
+                self._log_hit(spec.func.__qualname__, key)
+                return data
 
     def recompute(
         self,
@@ -613,15 +651,77 @@ class APICache:
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> Any:
-        """Synchronously execute ``compute_fn`` and overwrite the cached value."""
-        key = build_cache_key(spec, args, kwargs, self.namespace)
+        """Synchronously execute ``compute_fn``, overwrite cache, and clear stats."""
+        key, params_json = build_cache_key(spec, args, kwargs, self.namespace)
         result = compute_fn(*args, **kwargs)
         encoded = _to_jsonable(result)
-        self._set_entry(key, encoded)
+        self._write_entry(key, encoded, params_json)
         return encoded
 
+    def _scan_spec_keys(self, spec: CacheSpec) -> list[str]:
+        rconn = self._get_sync_client()
+        if not spec.has_parameters:
+            key = f"{self.namespace}:{spec.func_id}"
+            return [key] if rconn.exists(key) else []
+
+        pattern = _key_pattern(spec, self.namespace)
+        keys: list[str] = []
+        for raw_key in rconn.scan_iter(match=pattern):
+            key = _decode_str(raw_key)
+            if not key.endswith(":lock"):
+                keys.append(key)
+        return keys
+
+    def stats(
+        self,
+        spec: CacheSpec,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Optional[dict[str, Any]]:
+        """Synchronously return cache hit stats for ``spec``."""
+        rconn = self._get_sync_client()
+        if args or kwargs or _can_bind(spec, args, kwargs):
+            key, _ = build_cache_key(spec, args, kwargs, self.namespace)
+            return _parse_stats(key, rconn.hgetall(key))
+
+        keys = self._scan_spec_keys(spec)
+        entries: list[dict[str, Any]] = []
+        for key in keys:
+            parsed = _parse_stats(key, rconn.hgetall(key))
+            if parsed is not None:
+                entries.append(parsed)
+        return {
+            "total_hits": sum(entry["hits"] for entry in entries),
+            "count": len(entries),
+            "entries": entries,
+        }
+
+    def delete(
+        self,
+        spec: CacheSpec,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+        *,
+        force: bool = False,
+    ) -> bool | int:
+        """Synchronously delete cached entry (only if ``hits == 0`` unless forced)."""
+        rconn = self._get_sync_client()
+        if args or kwargs or _can_bind(spec, args, kwargs):
+            key, _ = build_cache_key(spec, args, kwargs, self.namespace)
+            if force:
+                return bool(rconn.delete(key))
+            return bool(rconn.eval(_DELETE_IF_NO_HITS_LUA, 1, key))
+
+        deleted = 0
+        for key in self._scan_spec_keys(spec):
+            if force:
+                deleted += int(rconn.delete(key))
+            else:
+                deleted += int(rconn.eval(_DELETE_IF_NO_HITS_LUA, 1, key))
+        return deleted
+
     # ------------------------------------------------------------------
-    # Endpoint wrapping, pre-computation, and periodic refresh
+    # Endpoint wrapping & periodic tick (Celery / async)
     # ------------------------------------------------------------------
 
     def wrap_endpoint(
@@ -640,179 +740,173 @@ class APICache:
 
         return cached_endpoint
 
-    def schedule_refresh(
-        self,
-        func: Callable[..., Any],
-        *args: Any,
-        interval: Optional[float] = None,
-        **kwargs: Any,
-    ) -> str:
-        """Register a ``@ep.cache`` function + arguments for periodic refresh.
+    def _resolve_specs(
+        self, funcs: Optional[Iterable[Callable[..., Any]]]
+    ) -> list[CacheSpec]:
+        if funcs is None:
+            return list(_registered_specs.values())
+        return [_require_cache_spec(func) for func in funcs]
 
-        Returns the Redis cache key registered for periodic refresh.
-        """
-        spec = _require_cache_spec(func)
-        refresh_interval = spec.ttl if interval is None else interval
-        if refresh_interval is None or refresh_interval <= 0:
-            raise ValueError(
-                "Periodic refresh requires a positive ttl on @ep.cache "
-                "or an explicit positive interval"
-            )
-        cache_key = build_cache_key(spec, args, kwargs, self.namespace)
-        compute_fn = self._resolve_compute_fn(spec)
-        self._refresh_targets[cache_key] = _RefreshTarget(
-            spec=spec,
-            compute_fn=compute_fn,
-            args=args,
-            kwargs=dict(kwargs),
-            cache_key=cache_key,
-            interval=float(refresh_interval),
-        )
-        if self._periodic_wakeup is not None:
-            self._periodic_wakeup.set()
-        return cache_key
-
-    async def precompute(
+    def _wrap_for_tick(
         self,
-        func: Callable[..., Any],
-        *args: Any,
-        force: bool = False,
-        periodic: bool = False,
-        interval: Optional[float] = None,
-        **kwargs: Any,
+        spec: CacheSpec,
+        db_wrapper: Optional[Callable[[Callable[..., Any]], Callable[..., Any]]],
+    ) -> Callable[..., Any]:
+        fn = self._compute_fns.get(spec.func, spec.func)
+        wrapper = db_wrapper if db_wrapper is not None else self.db_wrapper
+        return wrapper(fn) if wrapper is not None else fn
+
+    def _sync_invoke_for_tick(
+        self, fn: Callable[..., Any], params: dict[str, Any]
     ) -> Any:
-        """Explicitly pre-compute and populate cache for ``func(*args, **kwargs)``.
+        if inspect.iscoroutinefunction(fn):
+            return asyncio.run(fn(**params))
+        return fn(**params)
 
-        Intended to be called from application startup (e.g. FastAPI ``lifespan``).
-        When ``force=False`` (default), skips recomputation if a fresh value is
-        already present in Redis (safe across multi-worker startups).
-        When ``periodic=True``, also registers this target with the periodic
-        background refresher.
+    def tick(
+        self,
+        funcs: Optional[Iterable[Callable[..., Any]]] = None,
+        *,
+        db_wrapper: Optional[Callable[[Callable[..., Any]], Callable[..., Any]]] = None,
+    ) -> dict[str, int]:
+        """Inspect cached entries and rebuild stale active keys or delete unused ones.
+
+        Designed to be registered as a periodic Celery Beat task. For every cached
+        entry belonging to a ``@ep.cache`` function:
+        - When ``ttl`` has elapsed and ``hits > 0``: rebuilds under a distributed lock
+          and resets ``hits`` to ``0``.
+        - When ``ttl`` has elapsed (or ``idle_ttl`` for ``ttl=None``) and ``hits == 0``:
+          atomically deletes the unused entry without rebuilding.
         """
-        spec = _require_cache_spec(func)
-        if periodic:
-            refresh_interval = spec.ttl if interval is None else interval
-            if refresh_interval is None or refresh_interval <= 0:
-                raise ValueError(
-                    "Periodic refresh requires a positive ttl on @ep.cache "
-                    "or an explicit positive interval"
-                )
-        compute_fn = self._resolve_compute_fn(spec)
-        key = build_cache_key(spec, args, kwargs, self.namespace)
+        rconn = self._get_sync_client()
+        summary = {"checked": 0, "rebuilt": 0, "deleted": 0, "skipped": 0, "errors": 0}
 
-        if force:
-            result = await self.arecompute(spec, compute_fn, args, kwargs)
-        else:
-            rconn = self._get_async_client()
-            existing = _deserialize_entry(await rconn.get(key))
-            if existing is not None:
-                effective_ttl = spec.ttl if interval is None else interval
-                if not existing.is_stale(effective_ttl):
-                    result = existing.data
-                else:
-                    await self._arun_background_refresh(
-                        spec, compute_fn, key, args, kwargs, effective_ttl
-                    )
-                    refreshed = _deserialize_entry(await rconn.get(key))
-                    result = refreshed.data if refreshed is not None else existing.data
-            else:
-                result = await self._acompute_with_lock(
-                    spec, compute_fn, key, args, kwargs
-                )
-
-        if periodic:
-            self.schedule_refresh(func, *args, interval=interval, **kwargs)
-
-        return result
-
-    def start_periodic_refresh(self) -> None:
-        """Start the background periodic refresh loop on the running event loop."""
-        if self._periodic_task is not None and not self._periodic_task.done():
-            return
-        self._periodic_wakeup = asyncio.Event()
-        self._periodic_stop = asyncio.Event()
-        self._periodic_task = asyncio.create_task(self._periodic_loop())
-
-    async def stop_periodic_refresh(self) -> None:
-        """Stop the periodic refresh loop and await its exit."""
-        if self._periodic_stop is not None:
-            self._periodic_stop.set()
-        if self._periodic_wakeup is not None:
-            self._periodic_wakeup.set()
-        if self._periodic_task is not None:
-            if not self._periodic_task.done():
-                self._periodic_task.cancel()
-                try:
-                    await self._periodic_task
-                except asyncio.CancelledError:
-                    pass
-            self._periodic_task = None
-        self._periodic_wakeup = None
-        self._periodic_stop = None
-
-    async def _periodic_loop(self) -> None:
-        assert self._periodic_wakeup is not None
-        assert self._periodic_stop is not None
-        next_run: dict[str, float] = {}
-
-        while not self._periodic_stop.is_set():
-            now = time.monotonic()
-            # Drop removed targets and initialize newly added targets
-            for key in list(next_run):
-                if key not in self._refresh_targets:
-                    next_run.pop(key, None)
-            for key, target in self._refresh_targets.items():
-                if key not in next_run:
-                    next_run[key] = now + target.interval
-
-            if not self._refresh_targets:
-                self._periodic_wakeup.clear()
-                await self._periodic_wakeup.wait()
+        for spec in self._resolve_specs(funcs):
+            if spec.ttl is None and spec.idle_ttl is None:
                 continue
 
-            soonest = min(next_run.values())
-            delay = soonest - time.monotonic()
-            if delay > 0:
-                self._periodic_wakeup.clear()
+            compute_fn = self._wrap_for_tick(spec, db_wrapper)
+            for key in self._scan_spec_keys(spec):
+                entry = _parse_stats(key, rconn.hgetall(key))
+                if entry is None:
+                    continue
+                summary["checked"] += 1
+
+                action = _decide_tick_action(spec, entry)
+                if action == "skip":
+                    continue
+                if action == "delete":
+                    if rconn.eval(_DELETE_IF_NO_HITS_LUA, 1, key):
+                        summary["deleted"] += 1
+                    else:
+                        summary["skipped"] += 1
+                    continue
+
+                lock_key = f"{key}:lock"
+                lock_px = max(1, int(spec.lock_timeout * 1000))
+                token = secrets.token_hex(16)
+                if not rconn.set(lock_key, token, nx=True, px=lock_px):
+                    summary["skipped"] += 1
+                    continue
+
                 try:
-                    await asyncio.wait_for(self._periodic_wakeup.wait(), timeout=delay)
-                except asyncio.TimeoutError:
-                    pass
+                    latest = _parse_stats(key, rconn.hgetall(key))
+                    if latest is None or _decide_tick_action(spec, latest) != "rebuild":
+                        summary["skipped"] += 1
+                        continue
+                    params = latest["params"]
+                    params_json = json.dumps(
+                        params, sort_keys=True, separators=(",", ":")
+                    )
+                    result = self._sync_invoke_for_tick(compute_fn, params)
+                    self._write_entry(key, _to_jsonable(result), params_json)
+                    summary["rebuilt"] += 1
+                except Exception as exc:
+                    summary["errors"] += 1
+                    self._log_error(
+                        f"Cache tick rebuild failed for "
+                        f"{spec.func.__qualname__} ({key}): {exc}"
+                    )
+                finally:
+                    self._release_lock(lock_key, token)
+
+        return summary
+
+    async def atick(
+        self,
+        funcs: Optional[Iterable[Callable[..., Any]]] = None,
+        *,
+        db_wrapper: Optional[Callable[[Callable[..., Any]], Callable[..., Any]]] = None,
+    ) -> dict[str, int]:
+        """Async counterpart to ``tick()``."""
+        rconn = self._get_async_client()
+        summary = {"checked": 0, "rebuilt": 0, "deleted": 0, "skipped": 0, "errors": 0}
+
+        for spec in self._resolve_specs(funcs):
+            if spec.ttl is None and spec.idle_ttl is None:
                 continue
 
-            now = time.monotonic()
-            for key, target in list(self._refresh_targets.items()):
-                due_at = next_run.get(key)
-                if due_at is not None and now >= due_at:
-                    next_run[key] = now + target.interval
-                    self._schedule_async_refresh(
-                        target.spec,
-                        target.compute_fn,
-                        target.cache_key,
-                        target.args,
-                        target.kwargs,
-                        staleness_ttl=target.interval * 0.95,
-                    )
+            compute_fn = self._wrap_for_tick(spec, db_wrapper)
+            for key in await self._ascan_spec_keys(spec):
+                entry = _parse_stats(key, await rconn.hgetall(key))
+                if entry is None:
+                    continue
+                summary["checked"] += 1
 
-    async def wait_for_background_tasks(self) -> None:
-        """Await any currently running background refresh tasks."""
-        if self._background_tasks:
-            await asyncio.gather(*list(self._background_tasks), return_exceptions=True)
+                action = _decide_tick_action(spec, entry)
+                if action == "skip":
+                    continue
+                if action == "delete":
+                    if await rconn.eval(_DELETE_IF_NO_HITS_LUA, 1, key):
+                        summary["deleted"] += 1
+                    else:
+                        summary["skipped"] += 1
+                    continue
+
+                lock_key = f"{key}:lock"
+                lock_px = max(1, int(spec.lock_timeout * 1000))
+                token = secrets.token_hex(16)
+                if not await rconn.set(lock_key, token, nx=True, px=lock_px):
+                    summary["skipped"] += 1
+                    continue
+
+                try:
+                    latest = _parse_stats(key, await rconn.hgetall(key))
+                    if latest is None or _decide_tick_action(spec, latest) != "rebuild":
+                        summary["skipped"] += 1
+                        continue
+                    params = latest["params"]
+                    params_json = json.dumps(
+                        params, sort_keys=True, separators=(",", ":")
+                    )
+                    result = await self._acall(compute_fn, (), params)
+                    await self._awrite_entry(key, _to_jsonable(result), params_json)
+                    summary["rebuilt"] += 1
+                except Exception as exc:
+                    summary["errors"] += 1
+                    self._log_error(
+                        f"Cache tick rebuild failed for "
+                        f"{spec.func.__qualname__} ({key}): {exc}"
+                    )
+                finally:
+                    await self._arelease_lock(lock_key, token)
+
+        return summary
 
     async def close(self) -> None:
-        """Stop background refresh tasks and close owned Redis connections."""
-        await self.stop_periodic_refresh()
-
-        if self._background_tasks:
-            tasks = list(self._background_tasks)
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            self._background_tasks.clear()
-
+        """Close owned Redis connections."""
         if self._owns_async_client and self._async_client is not None:
-            await self._async_client.aclose()
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+            if (
+                self._async_client_loop is None
+                or self._async_client_loop is running_loop
+            ):
+                await self._async_client.aclose()
             self._async_client = None
+            self._async_client_loop = None
             self._owns_async_client = False
 
         if self._owns_sync_client and self._sync_client is not None:
@@ -820,21 +914,13 @@ class APICache:
             self._sync_client = None
             self._owns_sync_client = False
 
-    @asynccontextmanager
-    async def lifespan(self):
-        """Async context manager for FastAPI lifespan integration."""
-        self.start_periodic_refresh()
-        try:
-            yield self
-        finally:
-            await self.close()
-
 
 # ----------------------------------------------------------------------
-# Default module-level cache registry (used by @ep.cache & recompute())
+# Default module-level cache registry (used by @ep.cache & tick())
 # ----------------------------------------------------------------------
 
 _default_cache: Optional[APICache] = None
+_registered_specs: dict[str, CacheSpec] = {}
 
 
 def configure_api_cache(
@@ -843,6 +929,7 @@ def configure_api_cache(
     debug: bool = False,
     logger: Optional[logging.Logger] = None,
     namespace: str = DEFAULT_KEY_PREFIX,
+    db_wrapper: Optional[Callable[[Callable[..., Any]], Callable[..., Any]]] = None,
 ) -> APICache:
     """Configure and return the shared default ``APICache`` instance."""
     global _default_cache
@@ -851,6 +938,7 @@ def configure_api_cache(
         debug=debug,
         logger=logger,
         namespace=namespace,
+        db_wrapper=db_wrapper,
     )
     return _default_cache
 
@@ -865,10 +953,35 @@ def get_api_cache() -> APICache:
     return _default_cache
 
 
-def reset_api_cache() -> None:
-    """Clear the default ``APICache`` instance (primarily for testing)."""
+def reset_api_cache(*, clear_registry: bool = False) -> None:
+    """Clear the default ``APICache`` instance (and optionally the func registry)."""
     global _default_cache
     _default_cache = None
+    if clear_registry:
+        _registered_specs.clear()
+
+
+def get_registered_specs() -> dict[str, CacheSpec]:
+    """Return a copy of all registered ``@ep.cache`` specs."""
+    return dict(_registered_specs)
+
+
+def tick(
+    funcs: Optional[Iterable[Callable[..., Any]]] = None,
+    *,
+    db_wrapper: Optional[Callable[[Callable[..., Any]], Callable[..., Any]]] = None,
+) -> dict[str, int]:
+    """Run one cache maintenance tick (suitable as a Celery Beat periodic task)."""
+    return get_api_cache().tick(funcs=funcs, db_wrapper=db_wrapper)
+
+
+async def atick(
+    funcs: Optional[Iterable[Callable[..., Any]]] = None,
+    *,
+    db_wrapper: Optional[Callable[[Callable[..., Any]], Callable[..., Any]]] = None,
+) -> dict[str, int]:
+    """Async counterpart to ``tick()``."""
+    return await get_api_cache().atick(funcs=funcs, db_wrapper=db_wrapper)
 
 
 def _require_cache_spec(func: Callable[..., Any]) -> CacheSpec:
@@ -884,18 +997,21 @@ def make_cached_callable(
     func: Callable[..., Any],
     *,
     ttl: Optional[float] = None,
+    idle_ttl: Optional[float] = None,
     key_prefix: Optional[str] = None,
     lock_timeout: float = DEFAULT_LOCK_TIMEOUT,
     wait_timeout: float = DEFAULT_WAIT_TIMEOUT,
 ) -> Callable[..., Any]:
-    """Create a cached wrapper with ``.recompute()`` attached for ``@ep.cache``."""
+    """Create a cached wrapper with ``recompute``, ``stats``, and ``delete``."""
     spec = CacheSpec(
         func=func,
         ttl=ttl,
+        idle_ttl=idle_ttl,
         key_prefix=key_prefix,
         lock_timeout=lock_timeout,
         wait_timeout=wait_timeout,
     )
+    _registered_specs[spec.func_id] = spec
 
     if inspect.iscoroutinefunction(func):
 
@@ -906,8 +1022,18 @@ def make_cached_callable(
         async def async_recompute(*args: Any, **kwargs: Any) -> Any:
             return await get_api_cache().arecompute(spec, func, args, kwargs)
 
+        async def async_stats(*args: Any, **kwargs: Any) -> Optional[dict[str, Any]]:
+            return await get_api_cache().astats(spec, args, kwargs)
+
+        async def async_delete(
+            *args: Any, force: bool = False, **kwargs: Any
+        ) -> bool | int:
+            return await get_api_cache().adelete(spec, args, kwargs, force=force)
+
         async_wrapper._api_cache_spec = spec  # type: ignore[attr-defined]
         async_wrapper.recompute = async_recompute  # type: ignore[attr-defined]
+        async_wrapper.stats = async_stats  # type: ignore[attr-defined]
+        async_wrapper.delete = async_delete  # type: ignore[attr-defined]
         return async_wrapper
 
     @wraps(func)
@@ -917,6 +1043,14 @@ def make_cached_callable(
     def sync_recompute(*args: Any, **kwargs: Any) -> Any:
         return get_api_cache().recompute(spec, func, args, kwargs)
 
+    def sync_stats(*args: Any, **kwargs: Any) -> Optional[dict[str, Any]]:
+        return get_api_cache().stats(spec, args, kwargs)
+
+    def sync_delete(*args: Any, force: bool = False, **kwargs: Any) -> bool | int:
+        return get_api_cache().delete(spec, args, kwargs, force=force)
+
     sync_wrapper._api_cache_spec = spec  # type: ignore[attr-defined]
     sync_wrapper.recompute = sync_recompute  # type: ignore[attr-defined]
+    sync_wrapper.stats = sync_stats  # type: ignore[attr-defined]
+    sync_wrapper.delete = sync_delete  # type: ignore[attr-defined]
     return sync_wrapper

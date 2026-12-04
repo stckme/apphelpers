@@ -605,6 +605,7 @@ class APIFactory:
         debug=None,
         logger=None,
         namespace=DEFAULT_KEY_PREFIX,
+        db_wrapper=None,
     ):
         """Configure Redis-backed API response caching for ``@ep.cache`` endpoints."""
         if debug is None:
@@ -618,6 +619,7 @@ class APIFactory:
             debug=debug,
             logger=logger,
             namespace=namespace,
+            db_wrapper=db_wrapper,
         )
         return self.api_cache
 
@@ -627,35 +629,6 @@ class APIFactory:
                 "API cache is not configured. Call api_factory.setup_cache(...) first."
             )
         return self.api_cache
-
-    async def precompute(
-        self,
-        func,
-        *args,
-        force=False,
-        periodic=False,
-        interval=None,
-        **kwargs,
-    ):
-        """Explicitly pre-compute and cache ``func(*args, **kwargs)`` at startup."""
-        return await self._require_api_cache().precompute(
-            func,
-            *args,
-            force=force,
-            periodic=periodic,
-            interval=interval,
-            **kwargs,
-        )
-
-    def schedule_refresh(self, func, *args, interval=None, **kwargs):
-        """Register ``func(*args, **kwargs)`` for periodic background refresh."""
-        return self._require_api_cache().schedule_refresh(
-            func, *args, interval=interval, **kwargs
-        )
-
-    def cache_lifespan(self):
-        """Return an async context manager that runs periodic refreshes and cleanup."""
-        return self._require_api_cache().lifespan()
 
     def setup_auth_header(self, auth_header_name: str):
         AuthByHeaderRouter.set_auth_header_name(auth_header_name)

@@ -122,6 +122,7 @@ def skip_dbtransaction(func):
 def cache(
     ttl=None,
     *,
+    idle_ttl=None,
     key_prefix=None,
     lock_timeout=DEFAULT_LOCK_TIMEOUT,
     wait_timeout=DEFAULT_WAIT_TIMEOUT,
@@ -129,13 +130,16 @@ def cache(
     """[FastAPI] Cache JSON-serializable API responses in Redis (never expiring).
 
     Supports ``@ep.cache``, ``@ep.cache(ttl=None)``, and ``@ep.cache(ttl=60)``.
-    Attaches ``.recompute(*args, **kwargs)`` on the decorated function to force
-    immediate recomputation and overwrite the cached value regardless of ``ttl``.
+    Cache is built lazily on first request. Attaches ``.recompute(*args, **kwargs)``,
+    ``.stats(*args, **kwargs)``, and ``.delete(*args, **kwargs)`` on the decorated
+    callable. Periodic rebuilds and zero-hit auto-deletion are driven by
+    ``apphelpers.rest.cache.tick()`` (e.g. from a Celery Beat task).
     """
     if callable(ttl):
         return make_cached_callable(
             ttl,
             ttl=None,
+            idle_ttl=idle_ttl,
             key_prefix=key_prefix,
             lock_timeout=lock_timeout,
             wait_timeout=wait_timeout,
@@ -145,6 +149,7 @@ def cache(
         return make_cached_callable(
             func,
             ttl=ttl,
+            idle_ttl=idle_ttl,
             key_prefix=key_prefix,
             lock_timeout=lock_timeout,
             wait_timeout=wait_timeout,
