@@ -10,7 +10,6 @@ build
 ipython
 nose
 converge
-hug
 psycopg2-binary
 peewee
 asyncpg
@@ -35,5 +34,4 @@ types-pytz
 types-redis
 redis
 loguru
-piccolo[postgres]
 honeybadger

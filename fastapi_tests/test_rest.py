@@ -343,7 +343,7 @@ class TestRest:
         assert response.status_code == 200
         assert "python-httpx" in response.text
 
-    async def test_piccolo(self, client: httpx.AsyncClient):
+    async def test_db_transaction(self, client: httpx.AsyncClient):
         url = base_url + "count-books"
         response = await client.get(url)
         assert response.json() == 0
@@ -356,6 +356,11 @@ class TestRest:
         url = base_url + "count-books"
         response = await client.get(url)
         assert response.json() == 3
+
+        # Failure after partial inserts: the whole transaction is rolled back
+        url = base_url + "add-books"
+        with pytest.raises(ValueError, match="Failure"):
+            await client.post(url, params={"succeed": False})
 
         url = base_url + "count-books"
         response = await client.get(url)

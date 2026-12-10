@@ -2,6 +2,11 @@
 History
 =======
 
+0.105.0 (2026-12-10)
+--------------------
+* Breaking: removed Hug support (``apphelpers.rest.hug``, ``apphelpers.errors.hug``)
+* Breaking: removed Piccolo support (``apphelpers.db.piccolo``); Peewee (sync/async) is the only ORM
+
 0.104.0 (2026-11-27)
 --------------------
 * Added support for Async Peewee

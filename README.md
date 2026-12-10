@@ -20,7 +20,7 @@ Common helper libraries for Python Apps
 sudo apt-get install postgresql
 sudo -u postgres createuser -d  $USERNAME -P
 createdb mydb
-pip install 'piccolo[postgres]'
+pip install -r requirements_dev.txt
 ```
 
 ## Credits

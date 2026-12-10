@@ -2,6 +2,7 @@ import datetime
 import logging
 import os
 from contextlib import contextmanager
+from functools import wraps
 from enum import Enum
 
 import pytz
@@ -14,11 +15,6 @@ except ImportError:
     from playhouse.pool import PooledPostgresqlExtDatabase
 
 from playhouse.shortcuts import model_to_dict
-
-try:
-    from hug.decorators import wraps
-except ModuleNotFoundError:
-    from functools import wraps
 
 
 def set_peewee_debug():
