@@ -1,6 +1,6 @@
 # AGENTS.md
 
-`apphelpers` is a shared library imported by several production services (stck.me).
+`apphelpers` is a shared library imported by several production services.
 Every exported name, decorator attribute, `User` field, error class and Redis key format
 is a contract with code you cannot see. **When in doubt, add; don't change or remove.**
 
