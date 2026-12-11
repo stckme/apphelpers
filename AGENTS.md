@@ -122,20 +122,28 @@ the wrapper, and `build()` reads them from there.
 ## 3. Footguns (read before touching auth, caching or transactions)
 
 - **`@ep.cache` keys come only from the function's bound parameters**
-  (`namespace:func_id:sha256(params)[:16]`). Users are not part of the key. A
-  `login_required` cached endpoint that returns per-user data **must** take the user
-  (for example `user_id: AuthParams.user_id`) as a parameter, or one user's response
-  is served to everyone. ACL checks still run on hits, because `access_wrapper` is
-  outside the cache.
+  (`namespace:func_id:sha256(params)[:16]`), never from the session. Parameter
+  types are checked when the decorator runs: only JSON-safe types are accepted
+  (see `_unsupported_type_reason` in `rest/cache.py` and `docs/api_caching.md`),
+  so `User`, `Request` and similar raise `TypeError`. A `login_required` cached
+  endpoint that returns per-user data must still take the user id
+  (`user_id: AuthParams.user_id`) as a parameter, or one user's response is served
+  to everyone. ACL checks still run on hits, because `access_wrapper` is outside
+  the cache.
 - **Cache entries have no Redis TTL.** `ttl` and `idle_ttl` are enforced only by
-  `apphelpers.rest.cache.tick()`, which consumers schedule with Celery Beat. Without a
-  tick, entries live forever. `tick()` rebuilds from the stored JSON `params`, so the
-  parameters of tick-refreshed endpoints must survive a JSON round trip. Specs are
-  registered in a **process-global** registry (`_registered_specs`, keyed by
-  `key_prefix` or `module.qualname`): the worker must import the endpoint modules, and
-  two functions with the same `key_prefix` silently overwrite each other.
-  `None` results under `not_found_on_none` raise 404 and are not cached. Exceptions
-  are never cached.
+  `apphelpers.rest.cache.tick()`, which consumers schedule with Celery Beat.
+  `ttl=None` on a function with parameters requires `idle_ttl`. Redis usage is
+  bounded per function by `max_entries` (default 1000) and per entry by
+  `MAX_PARAMS_BYTES`; beyond those, calls are served uncached. On the request path,
+  Redis errors fall back to calling the handler and trip a 5 s circuit breaker.
+  Keep these guarantees when changing the cache.
+- **One cache per process.** Specs (`_registered_specs`, keyed by `key_prefix` or
+  `module.qualname`) and framework-wrapped compute functions (`_compute_fns`) live
+  in module-level registries, and `APIFactory` falls back to `get_api_cache()`.
+  The Celery worker must import the endpoint modules. Two functions with the same
+  `key_prefix` silently overwrite each other (known issue).
+  `None` results under `not_found_on_none` raise 404 and are not cached on the
+  request path. Exceptions are never cached.
 - **Sync handlers behind `login_required` run on the event loop.** `access_wrapper` and
   the FastAPI Peewee `dbtransaction` wrapper are `async def` and call a sync `f`
   directly, so FastAPI's threadpool is bypassed. Blocking I/O in such handlers stalls

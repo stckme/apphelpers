@@ -2,6 +2,17 @@
 History
 =======
 
+0.105.0 (unreleased)
+--------------------
+* Added Redis-backed API response caching for FastAPI endpoints (``@ep.cache``,
+  ``APIFactory.setup_cache``, ``apphelpers.rest.cache.tick``); see
+  ``docs/api_caching.md``
+* ``@ep.cache`` only accepts JSON-safe parameter types (checked at import time),
+  caps cached parameter combinations per function (``max_entries``, default 1000)
+  and requires ``idle_ttl`` with ``ttl=None`` on functions with parameters
+* Cached endpoints fall back to calling the handler when Redis is unavailable
+* Python 3.10+ is required
+
 0.104.0 (2026-11-27)
 --------------------
 * Added support for Async Peewee

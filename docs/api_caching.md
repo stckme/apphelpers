@@ -29,6 +29,11 @@ stale entries that have zero hits.
   opening a database transaction.
 - **Debug visibility**: When `debug=True` (defaults to `settings.DEBUG`), cache
   hits are both logged (`app_logger.debug`) and printed to stdout.
+- **Bounded Redis usage**: Each function caches at most `max_entries` parameter
+  combinations (default 1000). Calls with new combinations beyond that, or with
+  parameters larger than 1 KB, are served uncached instead of growing Redis.
+- **Redis failures don't break endpoints**: If the cache Redis errors, requests are
+  served uncached (and Redis is skipped for 5 seconds) instead of returning 500.
 
 ## Basic Usage
 
@@ -36,10 +41,13 @@ Decorate sync or async FastAPI endpoints with `@ep.cache`:
 
 ```python
 from apphelpers.rest import endpoint as ep
+from apphelpers.rest.fastapi import AuthParams
 
-# Stored permanently in Redis; refreshed only via foo.recompute(...)
+# Never rebuilt automatically (refresh via foo.recompute(...)); copies with no
+# hits for an hour are deleted by tick(). idle_ttl is required here because
+# foo has parameters.
 @ep.skip_authorization
-@ep.cache(ttl=None)
+@ep.cache(ttl=None, idle_ttl=3600)
 def foo(a: int, b: int):
     return a + b
 
@@ -54,6 +62,11 @@ async def get_site_stats(site_id: int):
 @ep.cache(ttl=300)
 def get_summary():
     return {"total": 100}
+
+# Per-user data: the user id must be a parameter, so it is part of the cache key
+@ep.cache(ttl=60, max_entries=10_000)
+async def get_my_stats(user_id: AuthParams.user_id):
+    return {"user_id": user_id}
 ```
 
 ### Controlling the Cache
@@ -79,14 +92,57 @@ foo.delete(1, 2, force=True)  # Override zero-hit guard
 `@ep.login_required`, `@ep.any_group_required(...)`, `@ep.not_found_on_none`,
 and `@ep.response_model(...)`.
 
-For `ttl=None` endpoints that should still auto-clear when idle, pass
-`@ep.cache(ttl=None, idle_ttl=3600)` so `tick()` deletes zero-hit entries older
-than `idle_ttl` without ever auto-rebuilding them.
+`ttl=None` endpoints are never rebuilt by `tick()`. If the function has
+parameters, `idle_ttl` is required: `tick()` deletes zero-hit entries older than
+`idle_ttl`, so entries created by junk parameters can't fill the cache forever.
+Zero-argument functions have a single entry and may use `ttl=None` alone.
+
+## Parameters & Limits
+
+Parameter types are checked when the decorator runs (i.e. at import time); an
+unsupported parameter raises `TypeError` with the parameter name.
+
+- **Allowed**: `int`, `float`, `str`, `bool`, `None`, `Enum` subclasses,
+  `Literal[...]` of these, and `list[...]`, `dict[str, ...]`, `Optional[...]` /
+  unions built from them. `Annotated[...]` is unwrapped, so dependencies that
+  return allowed types work (e.g. `AuthParams.user_id`, `RequestHeaders.user_agent`).
+- **Rejected**: `User` (`AuthParams.user`, which contains the session id),
+  `Request`, `BackgroundTasks`, `bytes`/files, bare `list`/`dict`, dicts with
+  non-`str` keys, Pydantic models, other objects, unannotated parameters and
+  `*args`/`**kwargs`.
+
+When `tick()` rebuilds an entry, the stored JSON parameters are converted back to
+the annotated types (e.g. `"red"` back to `Color.RED`) before calling the function.
+
+Limits (each logs a warning at most once a minute per function):
+
+| Limit | Default | When exceeded |
+| ----- | ------- | ------------- |
+| `max_entries` per function | 1000 (`@ep.cache(max_entries=...)`, `None` = unlimited) | new combinations are computed but not stored; existing entries keep being served |
+| Canonical parameters JSON size | 1 KB (`apphelpers.rest.cache.MAX_PARAMS_BYTES`) | the call is computed but not stored |
+
+The count comes from the function's index set, which `tick()` and `stats()` prune
+when entries vanish from Redis. The cap protects Redis memory, not your database:
+uncached calls still run the handler, so rate limiting still belongs at the
+gateway. For defense in depth, run the cache on its own Redis instance with
+`maxmemory` and an `allkeys-lru` policy.
+
+## Redis Failures
+
+On the request path, a Redis error (connection refused, timeout, …) never fails
+the request. The handler is called directly, its result is returned uncached, a
+warning is logged, and Redis is skipped for the next 5 seconds
+(`REDIS_RETRY_INTERVAL`) so requests don't each wait for redis-py's retries.
+`recompute()`, `stats()`, `delete()` and `tick()` still raise Redis errors, so
+maintenance failures stay visible.
 
 ## Wiring with `APIFactory`
 
 Call `api_factory.setup_cache(...)` (or pass `cache_conn` to `APIFactory`)
-before registering routes:
+before registering routes. A factory without its own cache uses the process-wide
+one from `configure_api_cache(...)`, so a Celery worker can import endpoint
+modules after calling `configure_api_cache` alone. There is one cache per process:
+`setup_cache` and `configure_api_cache` both replace it.
 
 ```python
 import fastapi
@@ -139,6 +195,8 @@ celery_app.add_periodic_task(schedule=60, task=tick)
 - **Return values** must be JSON-serializable (primitives, `dict`, `list`, `None`,
   and types supported by FastAPI's `jsonable_encoder` such as Pydantic models,
   `datetime`, `UUID`, and `Enum`).
-- **Function parameters** for endpoints rebuilt by `tick()` should be
-  JSON-round-trippable primitives (`int`, `str`, `float`, `bool`, `None`, `list`,
-  `dict`) so Celery can reconstruct the call arguments from Redis.
+- **Response models**: with `@ep.response_model(...)`, cached data is encoded
+  using the route's `response_model_exclude_unset` / `by_alias` /
+  `exclude_defaults` / `exclude_none` settings, so cached and uncached responses
+  match.
+- **Function parameters**: see [Parameters & Limits](#parameters--limits).

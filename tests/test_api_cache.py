@@ -1,9 +1,11 @@
 import asyncio
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 import logging
 import threading
 import time
+from typing import Annotated, Optional
 from uuid import UUID
 
 from converge import settings
@@ -14,10 +16,13 @@ from redis.asyncio import Redis as AsyncRedis
 
 from apphelpers.rest import endpoint as ep
 from apphelpers.rest.cache import (
+    MAX_PARAMS_BYTES,
     APICache,
+    RedisError,
     atick,
     build_cache_key,
     configure_api_cache,
+    get_api_cache,
     reset_api_cache,
     tick,
 )
@@ -95,12 +100,86 @@ def test_decorator_validation():
         def bad_wait():
             return 1
 
+    for bad in (0, -1, 1.5, True):
+        with pytest.raises(ValueError, match="max_entries"):
+
+            @ep.cache(ttl=60, max_entries=bad)
+            def bad_max(x: int):
+                return x
+
+    with pytest.raises(ValueError, match="requires idle_ttl"):
+
+        @ep.cache(ttl=None)
+        def never_cleaned(x: int):
+            return x
+
+    # Zero-argument functions have a single entry, so ttl=None alone is fine
+    @ep.cache
+    def singleton():
+        return 1
+
+    @ep.cache(ttl=60, max_entries=None)
+    def uncapped(x: int):
+        return x
+
+
+class Color(Enum):
+    RED = "red"
+    BLUE = "blue"
+
+
+@dataclass
+class FakeUser:
+    id: int
+    sid: str
+
+
+def test_rejects_non_json_safe_params():
+    @ep.cache(ttl=60)
+    def allowed(
+        a: int,
+        b: str,
+        c: Optional[float],
+        d: bool,
+        e: Color,
+        f: list[int],
+        g: dict[str, list[str]],
+        h: Annotated[int, "injected by a dependency"],
+        i: int | None = None,
+    ):
+        return a
+
+    def rejected(annotation_src: str, reason: str):
+        namespace: dict = {}
+        exec(
+            f"def fn(x{annotation_src}):\n    return 1",
+            {**globals(), "FakeUser": FakeUser},
+            namespace,
+        )
+        with pytest.raises(TypeError, match=reason):
+            ep.cache(ttl=60)(namespace["fn"])
+
+    rejected(": FakeUser", "parameter 'x' has type FakeUser")
+    rejected("", "has no type annotation")
+    rejected(": dict", "bare dict")
+    rejected(": dict[int, str]", "non-str keys")
+    rejected(": list", "bare list")
+    rejected(": list[FakeUser]", "FakeUser")
+    rejected(": Optional[bytes]", "bytes")
+    rejected(": Annotated[FakeUser, 'dep']", "FakeUser")
+
+    with pytest.raises(TypeError, match="args"):
+
+        @ep.cache(ttl=60)
+        def var_args(*args: int):
+            return args
+
 
 def test_unconfigured_cache_raises():
     reset_api_cache()
 
-    @ep.cache(ttl=None)
-    def add(a, b):
+    @ep.cache(ttl=60)
+    def add(a: int, b: int):
         return a + b
 
     with pytest.raises(RuntimeError, match="not configured"):
@@ -117,8 +196,8 @@ def test_unconfigured_cache_raises():
 
 
 def test_canonical_cache_keys():
-    @ep.cache(ttl=None)
-    def add(a, b=2):
+    @ep.cache(ttl=60)
+    def add(a: int, b: int = 2):
         return a + b
 
     @ep.cache
@@ -126,7 +205,7 @@ def test_canonical_cache_keys():
         return "ok"
 
     @ep.cache(ttl=60, key_prefix="custom_prefix")
-    def with_prefix(x):
+    def with_prefix(x: int):
         return x
 
     spec_add = add._api_cache_spec
@@ -157,8 +236,8 @@ async def test_sync_direct_call_stats_recompute_and_never_expires(api_cache):
     cache, rconn = api_cache
     state = {"multiplier": 1, "calls": 0}
 
-    @ep.cache(ttl=None)
-    def compute(a, b):
+    @ep.cache(ttl=None, idle_ttl=3600)
+    def compute(a: int, b: int):
         state["calls"] += 1
         return (a + b) * state["multiplier"]
 
@@ -241,7 +320,7 @@ async def test_zero_arg_stats_and_safe_delete(api_cache):
 
 @pytest.mark.asyncio
 async def test_parameterized_bulk_delete_only_deletes_zero_hit_copies(api_cache):
-    @ep.cache(ttl=None)
+    @ep.cache(ttl=None, idle_ttl=3600)
     async def fetch(item_id: int):
         return {"id": item_id}
 
@@ -463,7 +542,7 @@ async def test_atick_preserves_cache_on_rebuild_error(api_cache):
 async def test_async_cold_miss_singleflight_wait(api_cache):
     calls = {"count": 0}
 
-    @ep.cache(ttl=None)
+    @ep.cache(ttl=None, idle_ttl=3600)
     async def slow_compute(x: int):
         calls["count"] += 1
         await asyncio.sleep(0.15)
@@ -479,7 +558,7 @@ async def test_sync_cold_miss_singleflight_wait(api_cache):
     calls = {"count": 0}
     lock = threading.Lock()
 
-    @ep.cache(ttl=None)
+    @ep.cache(ttl=None, idle_ttl=3600)
     def slow_sync(x: int):
         with lock:
             calls["count"] += 1
@@ -511,7 +590,7 @@ async def test_cross_process_wait_and_timeout(api_cache):
     cache, rconn = api_cache
     calls = {"count": 0}
 
-    @ep.cache(ttl=None, wait_timeout=2.0)
+    @ep.cache(ttl=None, idle_ttl=3600, wait_timeout=2.0)
     async def remote_computed(k: str):
         calls["count"] += 1
         return f"local:{k}"
@@ -584,7 +663,7 @@ async def test_accepts_existing_redis_client():
     async def ping_async():
         return "pong"
 
-    @ep.cache(ttl=None)
+    @ep.cache(ttl=None, idle_ttl=3600)
     def ping_sync(n: int):
         return n + 1
 
@@ -602,3 +681,242 @@ async def test_accepts_existing_redis_client():
         assert await rconn.ping() is True
         await _clear_namespace(rconn, ns)
         await rconn.aclose()
+
+
+@pytest.mark.asyncio
+async def test_async_max_entries_serves_new_params_uncached(api_cache, caplog):
+    cache, rconn = api_cache
+    calls = {"count": 0}
+
+    @ep.cache(ttl=60, max_entries=2)
+    async def fetch(item_id: int):
+        calls["count"] += 1
+        return {"id": item_id}
+
+    assert await fetch(1) == {"id": 1}
+    assert await fetch(2) == {"id": 2}
+    assert calls["count"] == 2
+
+    # Cap reached: a new combination is computed every time and never stored
+    with caplog.at_level(logging.WARNING, logger="test_api_cache"):
+        assert await fetch(3) == {"id": 3}
+        assert await fetch(3) == {"id": 3}
+    assert calls["count"] == 4
+    assert await fetch.stats(3) is None
+    warnings = [r for r in caplog.records if "max_entries=2" in r.message]
+    assert len(warnings) == 1  # rate limited
+
+    # Existing entries keep being served and refreshed
+    assert await fetch(1) == {"id": 1}
+    assert calls["count"] == 4
+    assert await fetch.recompute(2) == {"id": 2}
+    assert (await fetch.stats())["count"] == 2
+
+    # Freeing a slot lets the next combination in
+    assert await fetch.delete(2) is True
+    assert await fetch(3) == {"id": 3}
+    assert await fetch.stats(3) is not None
+    idx_key = f"{TEST_NAMESPACE}:_idx_:{fetch._api_cache_spec.func_id}"
+    assert await rconn.scard(idx_key) == 2
+
+
+@pytest.mark.asyncio
+async def test_sync_max_entries_serves_new_params_uncached(api_cache):
+    calls = {"count": 0}
+
+    @ep.cache(ttl=60, max_entries=1)
+    def double(x: int):
+        calls["count"] += 1
+        return x * 2
+
+    assert double(1) == 2
+    assert double(2) == 4
+    assert double(2) == 4
+    assert calls["count"] == 3
+    assert double.stats(2) is None
+    assert double(1) == 2
+    assert calls["count"] == 3
+    assert double.recompute(2) == 4
+    assert double.stats(2) is None
+
+
+@pytest.mark.asyncio
+async def test_unlimited_max_entries(api_cache):
+    @ep.cache(ttl=60, max_entries=None)
+    async def ident(x: int):
+        return x
+
+    for i in range(5):
+        await ident(i)
+    assert (await ident.stats())["count"] == 5
+
+
+@pytest.mark.asyncio
+async def test_oversized_params_are_served_uncached(api_cache):
+    calls = {"count": 0}
+
+    @ep.cache(ttl=60)
+    async def echo(text: str):
+        calls["count"] += 1
+        return len(text)
+
+    @ep.cache(ttl=60)
+    def echo_sync(text: str):
+        calls["count"] += 1
+        return len(text)
+
+    big = "x" * (MAX_PARAMS_BYTES + 1)
+    assert await echo(big) == len(big)
+    assert await echo(big) == len(big)
+    assert echo_sync(big) == len(big)
+    assert calls["count"] == 3
+    assert (await echo.stats())["count"] == 0
+    assert await echo.recompute(big) == len(big)
+    assert (await echo.stats())["count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_redis_unavailable_falls_back_to_compute(caplog):
+    reset_api_cache(clear_registry=True)
+    logger = logging.getLogger("test_api_cache_down")
+    cache = configure_api_cache(
+        dict(host="127.0.0.1", port=1, socket_connect_timeout=0.2),
+        logger=logger,
+        namespace=TEST_NAMESPACE,
+    )
+    calls = {"count": 0}
+
+    @ep.cache(ttl=60)
+    async def fetch(item_id: int):
+        calls["count"] += 1
+        return {"id": item_id}
+
+    @ep.cache(ttl=60)
+    def fetch_sync(item_id: int):
+        calls["count"] += 1
+        return {"id": item_id}
+
+    try:
+        with caplog.at_level(logging.WARNING, logger="test_api_cache_down"):
+            assert await fetch(1) == {"id": 1}  # waits for redis-py's retries
+            started = time.monotonic()
+            # Circuit breaker: later calls skip Redis entirely
+            assert await fetch(1) == {"id": 1}
+            assert fetch_sync(2) == {"id": 2}
+            assert time.monotonic() - started < 0.1
+        assert calls["count"] == 3
+        redis_warnings = [r for r in caplog.records if "Redis error" in r.message]
+        assert len(redis_warnings) == 1
+    finally:
+        await cache.close()
+        reset_api_cache(clear_registry=True)
+
+
+@pytest.mark.asyncio
+async def test_failed_cache_write_still_returns_result(api_cache, monkeypatch):
+    cache, _ = api_cache
+
+    async def broken_awrite(*args, **kwargs):
+        raise RedisError("write failed")
+
+    def broken_write(*args, **kwargs):
+        raise RedisError("write failed")
+
+    monkeypatch.setattr(cache, "_awrite_entry", broken_awrite)
+    monkeypatch.setattr(cache, "_write_entry", broken_write)
+
+    @ep.cache(ttl=60)
+    async def fetch(item_id: int):
+        return {"id": item_id}
+
+    @ep.cache(ttl=60)
+    def fetch_sync(item_id: int):
+        return {"id": item_id}
+
+    assert await fetch(1) == {"id": 1}
+    assert fetch_sync(1) == {"id": 1}
+
+
+@pytest.mark.asyncio
+async def test_tick_rebuild_restores_param_types(api_cache):
+    seen = []
+
+    @ep.cache(ttl=0.1)
+    async def paint(color: Color, scale: float):
+        seen.append((color, scale))
+        return {"color": color, "scale": scale}
+
+    assert await paint(Color.BLUE, 2) == {"color": "blue", "scale": 2}
+    assert await paint(Color.BLUE, 2) == {"color": "blue", "scale": 2}  # hit
+    await asyncio.sleep(0.15)
+
+    res = await atick()
+    assert res == {"checked": 1, "rebuilt": 1, "deleted": 0, "skipped": 0, "errors": 0}
+    assert seen[-1] == (Color.BLUE, 2.0)
+    assert isinstance(seen[-1][0], Color)
+
+
+@pytest.mark.asyncio
+async def test_compute_fn_registry_is_shared_across_cache_instances(api_cache):
+    cache, _ = api_cache
+    wrapped_calls = {"count": 0}
+
+    @ep.cache(ttl=0.1)
+    async def report(kind: str):
+        return {"kind": kind}
+
+    def with_tx(fn):
+        async def wrapped(*args, **kwargs):
+            wrapped_calls["count"] += 1
+            return await fn(*args, **kwargs)
+
+        return wrapped
+
+    cache.register_compute_fn(report._api_cache_spec, with_tx(report.__wrapped__))
+    await report("a")
+    await report("a")  # hit
+
+    # A cache configured later (e.g. in a Celery worker) reuses the registration
+    new_cache = configure_api_cache(_redis_params(), namespace=TEST_NAMESPACE)
+    assert get_api_cache() is new_cache
+    await asyncio.sleep(0.15)
+    res = await atick()
+    assert res["rebuilt"] == 1
+    # Direct calls compute with the raw function; tick uses the registered one
+    assert wrapped_calls["count"] == 1
+    await new_cache.close()
+
+
+@pytest.mark.asyncio
+async def test_redis_errors_trip_circuit_breaker(api_cache, monkeypatch):
+    cache, _ = api_cache
+    attempts = {"async": 0, "sync": 0}
+
+    async def failing_ahit(key):
+        attempts["async"] += 1
+        raise RedisError("down")
+
+    def failing_hit(key):
+        attempts["sync"] += 1
+        raise RedisError("down")
+
+    monkeypatch.setattr(cache, "_ahit_and_get", failing_ahit)
+    monkeypatch.setattr(cache, "_hit_and_get", failing_hit)
+
+    @ep.cache(ttl=60)
+    async def fetch(item_id: int):
+        return {"id": item_id}
+
+    @ep.cache(ttl=60)
+    def fetch_sync(item_id: int):
+        return {"id": item_id}
+
+    assert await fetch(1) == {"id": 1}
+    assert await fetch(2) == {"id": 2}
+    assert fetch_sync(3) == {"id": 3}
+    assert attempts == {"async": 1, "sync": 0}
+
+    # Once the retry interval passes, Redis is tried again
+    cache._redis_down_until = 0.0
+    assert fetch_sync(3) == {"id": 3}
+    assert attempts == {"async": 1, "sync": 1}

@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from functools import wraps
+from enum import Enum
+from functools import lru_cache, wraps
 import hashlib
 import inspect
 import json
@@ -10,6 +11,8 @@ import logging
 import secrets
 import threading
 import time
+import types
+import typing
 from typing import Any, Callable, Iterable, Optional
 
 try:
@@ -17,12 +20,32 @@ try:
 except ImportError:
     _fastapi_jsonable_encoder = None
 
+try:
+    from pydantic import TypeAdapter as _TypeAdapter
+except ImportError:
+    _TypeAdapter = None
+
+try:
+    from redis.exceptions import RedisError
+except ImportError:
+
+    class RedisError(Exception):  # type: ignore[no-redef]
+        pass
+
 
 DEFAULT_KEY_PREFIX = "apicache"
 DEFAULT_LOCK_TIMEOUT = 30.0
 DEFAULT_WAIT_TIMEOUT = 30.0
 DEFAULT_WAIT_POLL_INTERVAL = 0.05
 MAX_WAIT_POLL_INTERVAL = 0.25
+# Cap on cached parameter combinations per function (``max_entries=None`` disables)
+DEFAULT_MAX_ENTRIES = 1000
+# Calls whose canonical params JSON exceeds this many bytes are served uncached
+MAX_PARAMS_BYTES = 1024
+# Minimum seconds between repeated warnings of the same kind for one function
+WARNING_INTERVAL = 60.0
+# After a Redis error, requests skip the cache (serve uncached) for this many seconds
+REDIS_RETRY_INTERVAL = 5.0
 
 _RELEASE_LOCK_LUA = """
 if redis.call("get", KEYS[1]) == ARGV[1] then
@@ -61,7 +84,27 @@ end
 return 0
 """
 
+# Write a cache entry and add it to the function's index set, unless the index set
+# already holds ARGV[1] other entries (ARGV[1] < 0 means unlimited).
+# KEYS[1] = entry key, KEYS[2] = index key, ARGV[2..] = hash field/value pairs.
+_CAPPED_WRITE_LUA = """
+local max_entries = tonumber(ARGV[1])
+if max_entries >= 0
+    and redis.call("sismember", KEYS[2], KEYS[1]) == 0
+    and redis.call("scard", KEYS[2]) >= max_entries then
+    return 0
+end
+redis.call("hset", KEYS[1], unpack(ARGV, 2))
+redis.call("sadd", KEYS[2], KEYS[1])
+return 1
+"""
+
 _META_FIELDS = ("computed_at", "hits", "params")
+
+_ALLOWED_TYPES_HELP = (
+    "Cached endpoint parameters must be JSON-safe: int, float, str, bool, None, "
+    "an Enum, or list[...] / dict[str, ...] / Optional[...] of these."
+)
 
 _PORTABLE_CONN_KEYS = (
     "host",
@@ -96,6 +139,7 @@ class CacheSpec:
     key_prefix: Optional[str] = None
     lock_timeout: float = DEFAULT_LOCK_TIMEOUT
     wait_timeout: float = DEFAULT_WAIT_TIMEOUT
+    max_entries: Optional[int] = DEFAULT_MAX_ENTRIES
 
     def __post_init__(self) -> None:
         if self.ttl is not None and self.ttl <= 0:
@@ -106,6 +150,18 @@ class CacheSpec:
             raise ValueError("lock_timeout must be positive")
         if self.wait_timeout <= 0:
             raise ValueError("wait_timeout must be positive")
+        if self.max_entries is not None and (
+            isinstance(self.max_entries, bool)
+            or not isinstance(self.max_entries, int)
+            or self.max_entries <= 0
+        ):
+            raise ValueError("max_entries must be a positive integer or None")
+        _validate_params(self.func)
+        if self.ttl is None and self.idle_ttl is None and self.has_parameters:
+            raise ValueError(
+                f"@ep.cache on {self.func.__qualname__}: ttl=None on a function with "
+                "parameters requires idle_ttl, so tick() can delete unused entries"
+            )
 
     @property
     def func_id(self) -> str:
@@ -114,6 +170,101 @@ class CacheSpec:
     @property
     def has_parameters(self) -> bool:
         return bool(inspect.signature(self.func).parameters)
+
+
+def _resolved_annotations(func: Callable[..., Any]) -> dict[str, Any]:
+    try:
+        return typing.get_type_hints(func, include_extras=True)
+    except Exception:
+        return {}
+
+
+def _unwrap_annotated(tp: Any) -> Any:
+    while typing.get_origin(tp) is typing.Annotated:
+        tp = typing.get_args(tp)[0]
+    return tp
+
+
+def _unsupported_type_reason(tp: Any) -> Optional[str]:
+    """Return why ``tp`` is not a JSON-safe parameter type, or ``None`` if it is."""
+    tp = _unwrap_annotated(tp)
+    origin = typing.get_origin(tp)
+    args = typing.get_args(tp)
+
+    if tp is None or tp in (int, float, str, bool, type(None)):
+        return None
+    if isinstance(tp, type) and issubclass(tp, Enum):
+        return None
+    if origin is typing.Union or origin is types.UnionType:
+        for arg in args:
+            reason = _unsupported_type_reason(arg)
+            if reason:
+                return reason
+        return None
+    if origin is typing.Literal:
+        if all(isinstance(arg, (int, float, str, bool, type(None))) for arg in args):
+            return None
+        return f"has a non-JSON Literal value in {tp!r}"
+    if tp is list or (origin is list and not args):
+        return "is a bare list; use list[int], list[str], ..."
+    if origin is list:
+        return _unsupported_type_reason(args[0])
+    if tp is dict or (origin is dict and not args):
+        return "is a bare dict; use dict[str, ...]"
+    if origin is dict:
+        if _unwrap_annotated(args[0]) is not str:
+            return "is a dict with non-str keys (JSON object keys are strings)"
+        return _unsupported_type_reason(args[1])
+    name = getattr(tp, "__name__", None) or repr(tp)
+    return f"has type {name}, which is not JSON-safe"
+
+
+def _validate_params(func: Callable[..., Any]) -> None:
+    """Raise ``TypeError`` unless every parameter of ``func`` is JSON-safe."""
+    hints = _resolved_annotations(func)
+    for name, param in inspect.signature(func).parameters.items():
+        if param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD):
+            reason = "is *args/**kwargs"
+        else:
+            annotation = hints.get(name, param.annotation)
+            if annotation is inspect.Parameter.empty:
+                reason = "has no type annotation"
+            elif isinstance(annotation, str):
+                reason = f"has an unresolvable annotation {annotation!r}"
+            else:
+                reason = _unsupported_type_reason(annotation)
+        if reason:
+            raise TypeError(
+                f"@ep.cache on {func.__qualname__}: parameter '{name}' {reason}. "
+                f"{_ALLOWED_TYPES_HELP}"
+            )
+
+
+@lru_cache(maxsize=None)
+def _param_adapters(spec: "CacheSpec") -> dict[str, Any]:
+    """Pydantic adapters that turn stored JSON params back into annotated types."""
+    if _TypeAdapter is None:
+        return {}
+    hints = _resolved_annotations(spec.func)
+    adapters = {}
+    for name, param in inspect.signature(spec.func).parameters.items():
+        annotation = hints.get(name, param.annotation)
+        if annotation is not inspect.Parameter.empty:
+            adapters[name] = _TypeAdapter(_unwrap_annotated(annotation))
+    return adapters
+
+
+def _coerce_params(spec: "CacheSpec", params: dict[str, Any]) -> dict[str, Any]:
+    """Rebuild call kwargs from stored JSON params (e.g. Enum values -> members)."""
+    adapters = _param_adapters(spec)
+    return {
+        name: adapters[name].validate_python(value) if name in adapters else value
+        for name, value in params.items()
+    }
+
+
+def _params_too_large(params_json: str) -> bool:
+    return len(params_json.encode("utf-8")) > MAX_PARAMS_BYTES
 
 
 def _to_jsonable(value: Any) -> Any:
@@ -162,6 +313,20 @@ def build_cache_key(
 
 def _index_key(spec: CacheSpec, namespace: str) -> str:
     return f"{namespace}:_idx_:{spec.func_id}"
+
+
+def _entry_mapping(data: Any, params_json: str) -> dict[str, str]:
+    return {
+        "data": json.dumps(data),
+        "computed_at": str(time.time()),
+        "hits": "0",
+        "params": params_json,
+    }
+
+
+def _capped_write_args(spec: CacheSpec, mapping: dict[str, str]) -> list[Any]:
+    max_entries = -1 if spec.max_entries is None else spec.max_entries
+    return [max_entries, *(item for pair in mapping.items() for item in pair)]
 
 
 def _parse_meta(key: str, raw_values: list[Any]) -> Optional[dict[str, Any]]:
@@ -265,7 +430,8 @@ class APICache:
         else:
             self._register_existing_client(redis_conn)
 
-        self._compute_fns: dict[Callable[..., Any], Callable[..., Any]] = {}
+        self._last_warned: dict[tuple[str, str], float] = {}
+        self._redis_down_until = 0.0
 
         # In-process cold-miss single-flight events
         self._async_inflight: dict[str, asyncio.Event] = {}
@@ -332,8 +498,12 @@ class APICache:
     def register_compute_fn(
         self, spec: CacheSpec, compute_fn: Callable[..., Any]
     ) -> None:
-        """Bind a framework-wrapped compute callable (e.g. with DB transaction)."""
-        self._compute_fns[spec.func] = compute_fn
+        """Bind a framework-wrapped compute callable (e.g. with DB transaction).
+
+        Stored in the module-level registry so every ``APICache`` instance (e.g. one
+        configured later in a Celery worker) rebuilds through the same callable.
+        """
+        _compute_fns[spec.func] = compute_fn
 
     def _log_hit(self, func_name: str, key: str) -> None:
         if not self.debug:
@@ -348,6 +518,46 @@ class APICache:
             self.logger.exception(message)
         elif self.debug:
             print(f"[APICache ERROR] {message}")
+
+    def _warn(self, spec: CacheSpec, kind: str, message: str) -> None:
+        """Log a warning at most once per ``WARNING_INTERVAL`` per function and kind."""
+        now = time.monotonic()
+        last = self._last_warned.get((spec.func_id, kind))
+        if last is not None and now - last < WARNING_INTERVAL:
+            return
+        self._last_warned[(spec.func_id, kind)] = now
+        message = f"[APICache WARNING] {spec.func.__qualname__}: {message}"
+        if self.logger is not None:
+            self.logger.warning(message)
+        elif self.debug:
+            print(message)
+
+    def _warn_redis_error(self, spec: CacheSpec, exc: Exception) -> None:
+        # Circuit breaker: without it every request would wait for redis-py's
+        # connect timeout and retries before falling back.
+        self._redis_down_until = time.monotonic() + REDIS_RETRY_INTERVAL
+        self._warn(
+            spec,
+            "redis",
+            f"Redis error, serving uncached for {REDIS_RETRY_INTERVAL}s: {exc!r}",
+        )
+
+    def _redis_down(self) -> bool:
+        return time.monotonic() < self._redis_down_until
+
+    def _warn_params_too_large(self, spec: CacheSpec) -> None:
+        self._warn(
+            spec,
+            "params_size",
+            f"params exceed {MAX_PARAMS_BYTES} bytes, serving uncached",
+        )
+
+    def _warn_full(self, spec: CacheSpec) -> None:
+        self._warn(
+            spec,
+            "max_entries",
+            f"max_entries={spec.max_entries} reached, serving new params uncached",
+        )
 
     def cache_key_for(self, func: Callable[..., Any], *args: Any, **kwargs: Any) -> str:
         """Return the Redis key that ``func(*args, **kwargs)`` maps to."""
@@ -372,21 +582,41 @@ class APICache:
         data: Any,
         params_json: str,
         spec: Optional[CacheSpec] = None,
-    ) -> None:
+    ) -> bool:
+        """Write an entry; return ``False`` if ``spec.max_entries`` refused it."""
         rconn = self._get_async_client()
-        mapping = {
-            "data": json.dumps(data),
-            "computed_at": str(time.time()),
-            "hits": "0",
-            "params": params_json,
-        }
+        mapping = _entry_mapping(data, params_json)
         if spec is not None and spec.has_parameters:
-            async with rconn.pipeline(transaction=True) as pipe:
-                pipe.hset(key, mapping=mapping)
-                pipe.sadd(_index_key(spec, self.namespace), key)
-                await pipe.execute()
-        else:
-            await rconn.hset(key, mapping=mapping)
+            stored = await rconn.eval(
+                _CAPPED_WRITE_LUA,
+                2,
+                key,
+                _index_key(spec, self.namespace),
+                *_capped_write_args(spec, mapping),
+            )
+            return bool(stored)
+        await rconn.hset(key, mapping=mapping)
+        return True
+
+    async def _astore(
+        self, spec: CacheSpec, key: str, data: Any, params_json: str
+    ) -> None:
+        """Best-effort write for the request path: never raises on Redis errors."""
+        try:
+            stored = await self._awrite_entry(key, data, params_json, spec=spec)
+        except RedisError as exc:
+            self._warn_redis_error(spec, exc)
+            return
+        if not stored:
+            self._warn_full(spec)
+
+    async def _abypass(
+        self,
+        compute_fn: Callable[..., Any],
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        return _to_jsonable(await self._acall(compute_fn, args, kwargs))
 
     async def _aread_meta(
         self, key: str, spec: Optional[CacheSpec] = None
@@ -432,9 +662,22 @@ class APICache:
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
     ) -> Any:
-        """Return cached value (incrementing hit stats) or compute on cold miss."""
+        """Return cached value (incrementing hit stats) or compute on cold miss.
+
+        Falls back to calling ``compute_fn`` directly (uncached) when params are
+        too large or Redis is unavailable (then for ``REDIS_RETRY_INTERVAL`` seconds).
+        """
         key, params_json = build_cache_key(spec, args, kwargs, self.namespace)
-        found, data = await self._ahit_and_get(key)
+        if _params_too_large(params_json):
+            self._warn_params_too_large(spec)
+            return await self._abypass(compute_fn, args, kwargs)
+        if self._redis_down():
+            return await self._abypass(compute_fn, args, kwargs)
+        try:
+            found, data = await self._ahit_and_get(key)
+        except RedisError as exc:
+            self._warn_redis_error(spec, exc)
+            return await self._abypass(compute_fn, args, kwargs)
         if found:
             self._log_hit(spec.func.__qualname__, key)
             return data
@@ -460,18 +703,26 @@ class APICache:
 
         while True:
             token = secrets.token_hex(16)
-            acquired = await rconn.set(lock_key, token, nx=True, px=lock_px)
+            try:
+                acquired = await rconn.set(lock_key, token, nx=True, px=lock_px)
+            except RedisError as exc:
+                self._warn_redis_error(spec, exc)
+                return await self._abypass(compute_fn, args, kwargs)
             if acquired:
                 event = asyncio.Event()
                 self._async_inflight[key] = event
                 try:
-                    found, data = await self._ahit_and_get(key)
+                    try:
+                        found, data = await self._ahit_and_get(key)
+                    except RedisError as exc:
+                        self._warn_redis_error(spec, exc)
+                        found, data = False, None
                     if found:
                         self._log_hit(spec.func.__qualname__, key)
                         return data
                     result = await self._acall(compute_fn, args, kwargs)
                     encoded = _to_jsonable(result)
-                    await self._awrite_entry(key, encoded, params_json, spec=spec)
+                    await self._astore(spec, key, encoded, params_json)
                     return encoded
                 finally:
                     await self._arelease_lock(lock_key, token)
@@ -498,7 +749,11 @@ class APICache:
                 await asyncio.sleep(min(remaining, poll_interval))
                 poll_interval = min(poll_interval * 1.5, MAX_WAIT_POLL_INTERVAL)
 
-            found, data = await self._ahit_and_get(key)
+            try:
+                found, data = await self._ahit_and_get(key)
+            except RedisError as exc:
+                self._warn_redis_error(spec, exc)
+                return await self._abypass(compute_fn, args, kwargs)
             if found:
                 self._log_hit(spec.func.__qualname__, key)
                 return data
@@ -514,7 +769,10 @@ class APICache:
         key, params_json = build_cache_key(spec, args, kwargs, self.namespace)
         result = await self._acall(compute_fn, args, kwargs)
         encoded = _to_jsonable(result)
-        await self._awrite_entry(key, encoded, params_json, spec=spec)
+        if _params_too_large(params_json):
+            self._warn_params_too_large(spec)
+        elif not await self._awrite_entry(key, encoded, params_json, spec=spec):
+            self._warn_full(spec)
         return encoded
 
     async def _alist_spec_keys(self, spec: CacheSpec) -> list[str]:
@@ -576,21 +834,39 @@ class APICache:
         data: Any,
         params_json: str,
         spec: Optional[CacheSpec] = None,
-    ) -> None:
+    ) -> bool:
+        """Write an entry; return ``False`` if ``spec.max_entries`` refused it."""
         rconn = self._get_sync_client()
-        mapping = {
-            "data": json.dumps(data),
-            "computed_at": str(time.time()),
-            "hits": "0",
-            "params": params_json,
-        }
+        mapping = _entry_mapping(data, params_json)
         if spec is not None and spec.has_parameters:
-            with rconn.pipeline(transaction=True) as pipe:
-                pipe.hset(key, mapping=mapping)
-                pipe.sadd(_index_key(spec, self.namespace), key)
-                pipe.execute()
-        else:
-            rconn.hset(key, mapping=mapping)
+            stored = rconn.eval(
+                _CAPPED_WRITE_LUA,
+                2,
+                key,
+                _index_key(spec, self.namespace),
+                *_capped_write_args(spec, mapping),
+            )
+            return bool(stored)
+        rconn.hset(key, mapping=mapping)
+        return True
+
+    def _store(self, spec: CacheSpec, key: str, data: Any, params_json: str) -> None:
+        """Best-effort write for the request path: never raises on Redis errors."""
+        try:
+            stored = self._write_entry(key, data, params_json, spec=spec)
+        except RedisError as exc:
+            self._warn_redis_error(spec, exc)
+            return
+        if not stored:
+            self._warn_full(spec)
+
+    def _bypass(
+        self,
+        compute_fn: Callable[..., Any],
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> Any:
+        return _to_jsonable(compute_fn(*args, **kwargs))
 
     def _read_meta(
         self, key: str, spec: Optional[CacheSpec] = None
@@ -638,7 +914,16 @@ class APICache:
     ) -> Any:
         """Synchronous counterpart to ``aget_or_compute``."""
         key, params_json = build_cache_key(spec, args, kwargs, self.namespace)
-        found, data = self._hit_and_get(key)
+        if _params_too_large(params_json):
+            self._warn_params_too_large(spec)
+            return self._bypass(compute_fn, args, kwargs)
+        if self._redis_down():
+            return self._bypass(compute_fn, args, kwargs)
+        try:
+            found, data = self._hit_and_get(key)
+        except RedisError as exc:
+            self._warn_redis_error(spec, exc)
+            return self._bypass(compute_fn, args, kwargs)
         if found:
             self._log_hit(spec.func.__qualname__, key)
             return data
@@ -662,19 +947,27 @@ class APICache:
 
         while True:
             token = secrets.token_hex(16)
-            acquired = rconn.set(lock_key, token, nx=True, px=lock_px)
+            try:
+                acquired = rconn.set(lock_key, token, nx=True, px=lock_px)
+            except RedisError as exc:
+                self._warn_redis_error(spec, exc)
+                return self._bypass(compute_fn, args, kwargs)
             if acquired:
                 event = threading.Event()
                 with self._sync_lock:
                     self._sync_inflight[key] = event
                 try:
-                    found, data = self._hit_and_get(key)
+                    try:
+                        found, data = self._hit_and_get(key)
+                    except RedisError as exc:
+                        self._warn_redis_error(spec, exc)
+                        found, data = False, None
                     if found:
                         self._log_hit(spec.func.__qualname__, key)
                         return data
                     result = compute_fn(*args, **kwargs)
                     encoded = _to_jsonable(result)
-                    self._write_entry(key, encoded, params_json, spec=spec)
+                    self._store(spec, key, encoded, params_json)
                     return encoded
                 finally:
                     self._release_lock(lock_key, token)
@@ -697,7 +990,11 @@ class APICache:
                 time.sleep(min(remaining, poll_interval))
                 poll_interval = min(poll_interval * 1.5, MAX_WAIT_POLL_INTERVAL)
 
-            found, data = self._hit_and_get(key)
+            try:
+                found, data = self._hit_and_get(key)
+            except RedisError as exc:
+                self._warn_redis_error(spec, exc)
+                return self._bypass(compute_fn, args, kwargs)
             if found:
                 self._log_hit(spec.func.__qualname__, key)
                 return data
@@ -713,7 +1010,10 @@ class APICache:
         key, params_json = build_cache_key(spec, args, kwargs, self.namespace)
         result = compute_fn(*args, **kwargs)
         encoded = _to_jsonable(result)
-        self._write_entry(key, encoded, params_json, spec=spec)
+        if _params_too_large(params_json):
+            self._warn_params_too_large(spec)
+        elif not self._write_entry(key, encoded, params_json, spec=spec):
+            self._warn_full(spec)
         return encoded
 
     def _list_spec_keys(self, spec: CacheSpec) -> list[str]:
@@ -797,7 +1097,7 @@ class APICache:
         spec: CacheSpec,
         db_wrapper: Optional[Callable[[Callable[..., Any]], Callable[..., Any]]],
     ) -> Callable[..., Any]:
-        fn = self._compute_fns.get(spec.func, spec.func)
+        fn = _compute_fns.get(spec.func, spec.func)
         wrapper = db_wrapper if db_wrapper is not None else self.db_wrapper
         return wrapper(fn) if wrapper is not None else fn
 
@@ -863,7 +1163,9 @@ class APICache:
                     params_json = json.dumps(
                         params, sort_keys=True, separators=(",", ":")
                     )
-                    result = self._sync_invoke_for_tick(compute_fn, params)
+                    result = self._sync_invoke_for_tick(
+                        compute_fn, _coerce_params(spec, params)
+                    )
                     self._write_entry(key, _to_jsonable(result), params_json, spec=spec)
                     summary["rebuilt"] += 1
                 except Exception as exc:
@@ -924,7 +1226,9 @@ class APICache:
                     params_json = json.dumps(
                         params, sort_keys=True, separators=(",", ":")
                     )
-                    result = await self._acall(compute_fn, (), params)
+                    result = await self._acall(
+                        compute_fn, (), _coerce_params(spec, params)
+                    )
                     await self._awrite_entry(
                         key, _to_jsonable(result), params_json, spec=spec
                     )
@@ -968,6 +1272,8 @@ class APICache:
 
 _default_cache: Optional[APICache] = None
 _registered_specs: dict[str, CacheSpec] = {}
+# Framework-wrapped compute callables (DB transaction etc.), keyed by raw function
+_compute_fns: dict[Callable[..., Any], Callable[..., Any]] = {}
 
 
 def configure_api_cache(
@@ -1006,6 +1312,7 @@ def reset_api_cache(*, clear_registry: bool = False) -> None:
     _default_cache = None
     if clear_registry:
         _registered_specs.clear()
+        _compute_fns.clear()
 
 
 def get_registered_specs() -> dict[str, CacheSpec]:
@@ -1048,6 +1355,7 @@ def make_cached_callable(
     key_prefix: Optional[str] = None,
     lock_timeout: float = DEFAULT_LOCK_TIMEOUT,
     wait_timeout: float = DEFAULT_WAIT_TIMEOUT,
+    max_entries: Optional[int] = DEFAULT_MAX_ENTRIES,
 ) -> Callable[..., Any]:
     """Create a cached wrapper with ``recompute``, ``stats``, and ``delete``."""
     spec = CacheSpec(
@@ -1057,6 +1365,7 @@ def make_cached_callable(
         key_prefix=key_prefix,
         lock_timeout=lock_timeout,
         wait_timeout=wait_timeout,
+        max_entries=max_entries,
     )
     _registered_specs[spec.func_id] = spec
 

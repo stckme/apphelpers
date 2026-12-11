@@ -4,6 +4,7 @@ from typing import Annotated
 
 from converge import settings
 from fastapi import APIRouter, Body, Depends, File, Form, Header, Query
+from fastapi.encoders import jsonable_encoder
 from fastapi.routing import APIRoute
 from starlette.requests import Request
 
@@ -22,7 +23,11 @@ from apphelpers.errors.fastapi import (
     InvalidSessionError,
 )
 from apphelpers.rest import endpoint as ep
-from apphelpers.rest.cache import DEFAULT_KEY_PREFIX, configure_api_cache
+from apphelpers.rest.cache import (
+    DEFAULT_KEY_PREFIX,
+    configure_api_cache,
+    get_api_cache,
+)
 from apphelpers.rest.common import User, notify_honeybadger, phony
 
 if settings.get("HONEYBADGER_API_KEY"):
@@ -55,6 +60,34 @@ def raise_not_found_on_none(f, enabled=None):
 
             return wrapper
     return f
+
+
+def response_model_encoder(f, method_kw):
+    """Serialize ``f``'s result like FastAPI's response_model options would.
+
+    Used for cached endpoints: the cached JSON must keep ``exclude_unset`` and
+    similar semantics, otherwise model fields the handler never set would be
+    returned (as defaults) once the response is served from cache.
+    """
+    options = dict(
+        by_alias=method_kw.get("response_model_by_alias", True),
+        exclude_unset=method_kw.get("response_model_exclude_unset", False),
+        exclude_defaults=method_kw.get("response_model_exclude_defaults", False),
+        exclude_none=method_kw.get("response_model_exclude_none", False),
+    )
+    if inspect.iscoroutinefunction(f):
+
+        @wraps(f)
+        async def async_wrapper(*ar, **kw):
+            return jsonable_encoder(await f(*ar, **kw), **options)
+
+        return async_wrapper
+
+    @wraps(f)
+    def wrapper(*ar, **kw):
+        return jsonable_encoder(f(*ar, **kw), **options)
+
+    return wrapper
 
 
 def honeybadger_wrapper(hb):
@@ -624,11 +657,9 @@ class APIFactory:
         return self.api_cache
 
     def _require_api_cache(self):
-        if self.api_cache is None:
-            raise RuntimeError(
-                "API cache is not configured. Call api_factory.setup_cache(...) first."
-            )
-        return self.api_cache
+        # Fall back to the process-wide cache so a Celery worker that calls
+        # configure_api_cache(...) can import endpoint modules without setup_cache.
+        return self.api_cache if self.api_cache is not None else get_api_cache()
 
     def setup_auth_header(self, auth_header_name: str):
         AuthByHeaderRouter.set_auth_header_name(auth_header_name)
@@ -879,6 +910,8 @@ class APIFactory:
                 )
             )
             db_wrapped = inner_db_wrapper(raw_f)
+            if "response_model" in method_kw:
+                db_wrapped = response_model_encoder(db_wrapped, method_kw)
             api_cache.register_compute_fn(cache_spec, db_wrapped)
             not_found_enabled = getattr(f, "not_found_on_none", None) is True
             compute_fn = raise_not_found_on_none(db_wrapped, enabled=not_found_enabled)

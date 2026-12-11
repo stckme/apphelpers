@@ -12,8 +12,13 @@ from redis.asyncio import Redis as AsyncRedis
 import settings
 from apphelpers.async_sessions import SessionDBHandler
 from apphelpers.rest import endpoint as ep
-from apphelpers.rest.cache import atick, reset_api_cache
-from apphelpers.rest.fastapi import APIFactory
+from apphelpers.rest.cache import (
+    atick,
+    configure_api_cache,
+    get_api_cache,
+    reset_api_cache,
+)
+from apphelpers.rest.fastapi import APIFactory, AuthParams
 from fastapi_tests.app.models import Book, db
 
 TEST_CACHE_NS = "test_fastapi_apicache"
@@ -58,7 +63,7 @@ async def cached_app_bundle():
     }
 
     @ep.skip_authorization
-    @ep.cache(ttl=None)
+    @ep.cache(ttl=None, idle_ttl=3600)
     def sync_sum(a: int, b: int):
         state["sync_calls"] += 1
         return (a + b) * state["sync_mult"]
@@ -89,12 +94,19 @@ async def cached_app_bundle():
     @ep.skip_authorization
     @ep.not_found_on_none
     @ep.response_model(ItemSchema)
-    @ep.cache(ttl=None)
+    @ep.cache(ttl=None, idle_ttl=3600)
     async def get_item(name: str):
         state["not_found_calls"] += 1
         if name == "missing":
             return None
         return {"name": name, "count": state["not_found_calls"]}
+
+    # Returns a model instance with an unset optional field
+    @ep.skip_authorization
+    @ep.response_model(ItemSchema)
+    @ep.cache(ttl=60)
+    async def get_model_item(name: str):
+        return ItemSchema(name=name, count=7)
 
     # Test Piccolo DB transaction inside cache miss (skipped on cache hit)
     @ep.skip_authorization
@@ -120,6 +132,7 @@ async def cached_app_bundle():
     api_factory.get("/secure-above")(secure_above)
     api_factory.get("/secure-below")(secure_below)
     api_factory.get("/items/{name}")(get_item)
+    api_factory.get("/model-items/{name}")(get_model_item)
     api_factory.get("/cached-books")(cached_book_count)
 
     app = fastapi.FastAPI()
@@ -141,6 +154,7 @@ async def cached_app_bundle():
                 "secure_above": secure_above,
                 "secure_below": secure_below,
                 "get_item": get_item,
+                "get_model_item": get_model_item,
                 "cached_book_count": cached_book_count,
             },
         }
@@ -324,6 +338,7 @@ async def test_fastapi_db_cached_endpoint_recompute_and_tick(cached_app_bundle):
 
 
 def test_registering_cached_endpoint_without_setup_cache_raises():
+    reset_api_cache(clear_registry=True)
     factory = APIFactory()
 
     @ep.skip_authorization
@@ -333,3 +348,60 @@ def test_registering_cached_endpoint_without_setup_cache_raises():
 
     with pytest.raises(RuntimeError, match="setup_cache"):
         factory.get("/unconfigured")(unconfigured)
+
+
+@pytest.mark.asyncio
+async def test_fastapi_cached_response_model_keeps_exclude_unset(cached_app_bundle):
+    client = cached_app_bundle["client"]
+    get_model_item = cached_app_bundle["endpoints"]["get_model_item"]
+
+    expected = {"name": "gizmo", "count": 7}  # "note" was never set
+    cold = await client.get("/model-items/gizmo")
+    assert cold.status_code == 200
+    assert cold.json() == expected
+    hit = await client.get("/model-items/gizmo")
+    assert hit.json() == expected
+    assert (await get_model_item.stats("gizmo"))["hits"] == 1
+
+    # tick() rebuilds through the same encoder
+    await get_model_item.delete("gizmo", force=True)
+    await client.get("/model-items/gizmo")
+    rconn = cached_app_bundle["rconn"]
+    key = get_api_cache().cache_key_for(get_model_item, "gizmo")
+    assert "note" not in await rconn.hget(key, "data")
+
+
+def test_cached_endpoint_rejects_user_param():
+    with pytest.raises(TypeError, match="parameter 'user' has type User"):
+
+        @ep.cache(ttl=60)
+        async def leaky(user: AuthParams.user):
+            return user.id
+
+    @ep.cache(ttl=60)
+    async def per_user(user_id: AuthParams.user_id):
+        return user_id
+
+
+@pytest.mark.asyncio
+async def test_factory_without_setup_cache_uses_configured_global_cache():
+    reset_api_cache(clear_registry=True)
+    cache = configure_api_cache(_redis_conn(), namespace=TEST_CACHE_NS)
+    try:
+        factory = APIFactory()
+
+        @ep.skip_authorization
+        @ep.cache(ttl=60)
+        async def worker_side(n: int):
+            return n * 2
+
+        # e.g. a Celery worker importing endpoint modules
+        factory.get("/worker-side")(worker_side)
+        assert factory.api_cache is None
+        assert await worker_side.recompute(4) == 8
+    finally:
+        await cache.close()
+        reset_api_cache(clear_registry=True)
+        rconn = AsyncRedis(**_redis_conn(), decode_responses=True)
+        await _clear_cache_keys(rconn)
+        await rconn.aclose()
