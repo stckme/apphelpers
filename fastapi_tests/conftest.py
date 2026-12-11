@@ -36,10 +36,14 @@ async def client():
 
 @pytest.fixture(scope="session", autouse=True)
 async def setup():
-    from apphelpers.db.piccolo import destroy_db_from_basetable, setup_db_from_basetable
-    from fastapi_tests.app.models import BaseTable
+    from apphelpers.db.async_peewee import destroy_db, setup_db_from_basemodel
+    from fastapi_tests.app.models import BaseModel, Book, db
 
     sessionsdb = SessionDBHandler(sessiondb_conn)
     await sessionsdb.destroy_all()
-    destroy_db_from_basetable(BaseTable)
-    setup_db_from_basetable(BaseTable)
+    await sessionsdb.close()
+    await destroy_db([Book])
+    await setup_db_from_basemodel(db, BaseModel)
+    yield
+    await destroy_db([Book])
+    await db.close_pool()

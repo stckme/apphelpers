@@ -5,7 +5,7 @@ from pydantic import BaseModel
 
 from apphelpers.rest import endpoint as ep
 from apphelpers.rest.fastapi import RequestHeaders, json_body, AuthParams, BodyParams
-from fastapi_tests.app.models import Book
+from fastapi_tests.app.models import Book, db
 
 
 @ep.login_optional
@@ -112,16 +112,25 @@ async def get_fields(fields: set = Query(..., default_factory=set)):
 
 @ep.skip_authorization
 async def add_books(succeed: bool):
-    await Book.insert(Book(name="The Pillars of the Earth")).run()
-    await Book.insert(Book(name="The Cathedral and the Bazaar")).run()
+    await Book.acreate(name="The Pillars of the Earth")
+    await Book.acreate(name="The Cathedral and the Bazaar")
     if not succeed:
         raise ValueError("Failure")
-    await Book.insert(Book(name="The Ego Trick")).run()
+    await Book.acreate(name="The Ego Trick")
+
+
+@ep.skip_authorization
+def add_books_sync(succeed: bool):
+    # Sync Peewee calls, bridged to the async connection via db.run (greenlet)
+    Book.create(name="Sync Book 1")
+    if not succeed:
+        raise ValueError("Failure")
+    Book.create(name="Sync Book 2")
 
 
 @ep.skip_authorization
 async def count_books():
-    return await Book.count()
+    return await db.count(Book.select())
 
 
 def setup_routes(factory):
@@ -152,3 +161,4 @@ def setup_routes(factory):
     factory.get("/fields")(get_fields)
     factory.get("/count-books")(count_books)
     factory.post("/add-books")(add_books)
+    factory.post("/add-books-sync")(add_books_sync)

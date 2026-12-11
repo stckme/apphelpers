@@ -1,18 +1,19 @@
-from piccolo import columns as col
-from piccolo.engine.postgres import PostgresEngine
+from peewee import TextField
 
 import settings
-from apphelpers.db.piccolo import BaseTable
+from apphelpers.db.async_peewee import create_base_model, create_pgdb_pool
 
-db = PostgresEngine(
-    config=dict(
-        host=settings.DB_HOST,
-        database=settings.DB_NAME,
-        user=settings.DB_USER,
-        password=settings.DB_PASS,
-    )
+db = create_pgdb_pool(
+    host=settings.DB_HOST,
+    database=settings.DB_NAME,
+    user=settings.DB_USER,
+    password=settings.DB_PASS,
 )
+BaseModel = create_base_model(db)
 
 
-class Book(BaseTable, db=db):
-    name = col.Text()
+class Book(BaseModel):
+    name = TextField()
+
+    class Meta:
+        table_name = "fastapi_tests_book"

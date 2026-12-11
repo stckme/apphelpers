@@ -4,15 +4,15 @@ from typing import Annotated
 
 from converge import settings
 from fastapi import APIRouter, Body, Depends, File, Form, Header, Query
+from fastapi.encoders import jsonable_encoder
 from fastapi.routing import APIRoute
 from starlette.requests import Request
 
 from apphelpers.async_sessions import SessionDBHandler
 from apphelpers.db import (
+    AsyncPostgresqlDatabase,
     async_dbtransaction_ctx,
     dbtransaction_ctx,
-    peewee_enabled,
-    AsyncPostgresqlDatabase,
 )
 from apphelpers.errors.fastapi import (
     BaseError,
@@ -22,14 +22,22 @@ from apphelpers.errors.fastapi import (
     InvalidSessionError,
 )
 from apphelpers.rest import endpoint as ep
+from apphelpers.rest.cache import (
+    DEFAULT_KEY_PREFIX,
+    configure_api_cache,
+    get_api_cache,
+)
 from apphelpers.rest.common import User, notify_honeybadger, phony
 
 if settings.get("HONEYBADGER_API_KEY"):
     from honeybadger import Honeybadger
 
 
-def raise_not_found_on_none(f):
-    if getattr(f, "not_found_on_none", None) is True:
+def raise_not_found_on_none(f, enabled=None):
+    should_raise = (
+        getattr(f, "not_found_on_none", None) is True if enabled is None else enabled
+    )
+    if should_raise:
         if inspect.iscoroutinefunction(f):
 
             @wraps(f)
@@ -51,6 +59,34 @@ def raise_not_found_on_none(f):
 
             return wrapper
     return f
+
+
+def response_model_encoder(f, method_kw):
+    """Serialize ``f``'s result like FastAPI's response_model options would.
+
+    Used for cached endpoints: the cached JSON must keep ``exclude_unset`` and
+    similar semantics, otherwise model fields the handler never set would be
+    returned (as defaults) once the response is served from cache.
+    """
+    options = dict(
+        by_alias=method_kw.get("response_model_by_alias", True),
+        exclude_unset=method_kw.get("response_model_exclude_unset", False),
+        exclude_defaults=method_kw.get("response_model_exclude_defaults", False),
+        exclude_none=method_kw.get("response_model_exclude_none", False),
+    )
+    if inspect.iscoroutinefunction(f):
+
+        @wraps(f)
+        async def async_wrapper(*ar, **kw):
+            return jsonable_encoder(await f(*ar, **kw), **options)
+
+        return async_wrapper
+
+    @wraps(f)
+    def wrapper(*ar, **kw):
+        return jsonable_encoder(f(*ar, **kw), **options)
+
+    return wrapper
 
 
 def honeybadger_wrapper(hb):
@@ -116,72 +152,62 @@ def honeybadger_wrapper(hb):
     return wrapper
 
 
-if peewee_enabled:
+def dbtransaction(db):
+    """
+    wrapper that make db transactions automic
+    note db connections are used only when it is needed (hence there is no
+    usual connection open/close)
+    """
 
-    def dbtransaction(db):
-        """
-        wrapper that make db transactions automic
-        note db connections are used only when it is needed (hence there is no
-        usual connection open/close)
-        """
+    def wrapper(f):
+        if inspect.iscoroutinefunction(f):
 
-        def wrapper(f):
-            if inspect.iscoroutinefunction(f):
+            @wraps(f)
+            async def async_wrapper(*ar, **kw):
+                with dbtransaction_ctx(db):
+                    return await f(*ar, **kw)
 
-                @wraps(f)
-                async def async_wrapper(*ar, **kw):
-                    with dbtransaction_ctx(db):
-                        return await f(*ar, **kw)
+            return async_wrapper
+        else:
 
-                return async_wrapper
-            else:
+            @wraps(f)
+            async def sync_wrapper(*ar, **kw):
+                with dbtransaction_ctx(db):
+                    return f(*ar, **kw)
 
-                @wraps(f)
-                async def sync_wrapper(*ar, **kw):
-                    with dbtransaction_ctx(db):
-                        return f(*ar, **kw)
+            return sync_wrapper
 
-                return sync_wrapper
+    return wrapper
 
-        return wrapper
 
-    def async_dbtransaction(db):
-        """
-        wrapper that make db transactions automic
-        note db connections are used only when it is needed (hence there is no
-        usual connection open/close)
-        """
+def async_dbtransaction(db):
+    """
+    wrapper that make db transactions automic
+    note db connections are used only when it is needed (hence there is no
+    usual connection open/close)
+    """
 
-        def wrapper(f):
-            if inspect.iscoroutinefunction(f):
+    def wrapper(f):
+        if inspect.iscoroutinefunction(f):
 
-                @wraps(f)
-                async def async_wrapper(*ar, **kw):
-                    async with async_dbtransaction_ctx(db):
-                        return await f(*ar, **kw)
+            @wraps(f)
+            async def async_wrapper(*ar, **kw):
+                async with async_dbtransaction_ctx(db):
+                    return await f(*ar, **kw)
 
-                return async_wrapper
-            else:
+            return async_wrapper
+        else:
 
-                @wraps(f)
-                async def sync_wrapper(*ar, **kw):
-                    async with async_dbtransaction_ctx(db):
-                        # Run sync peewee code in a greenlet so its queries
-                        # bridge to the async connection via await_()
-                        return await db.run(f, *ar, **kw)
+            @wraps(f)
+            async def sync_wrapper(*ar, **kw):
+                async with async_dbtransaction_ctx(db):
+                    # Run sync peewee code in a greenlet so its queries
+                    # bridge to the async connection via await_()
+                    return await db.run(f, *ar, **kw)
 
-                return sync_wrapper
+            return sync_wrapper
 
-        return wrapper
-
-else:
-    # for piccolo db
-    def dbtransaction(engine, allow_nested=True):
-        async def dependency():
-            async with dbtransaction_ctx(engine, allow_nested=allow_nested):
-                yield
-
-        return Depends(dependency)
+    return wrapper
 
 
 async def get_current_user(request: Request):
@@ -462,6 +488,7 @@ class APIFactory:
         site_identifier=None,
         auth_header_name="Authorization",
         auth_cookie_name="__s",
+        cache_conn=None,
     ):
         self.access_wrapper = phony
         self.multi_site_enabled = False
@@ -469,6 +496,7 @@ class APIFactory:
         self.urls_prefix = urls_prefix.rstrip("/")
         self.db_tr_wrapper = phony
         self.honeybadger_wrapper = phony
+        self.api_cache = None
 
         self.sessions = None
         self.sessiondb_conn = sessiondb_conn
@@ -476,6 +504,8 @@ class APIFactory:
             self.enable_multi_site(site_identifier)
         if sessiondb_conn:
             self.setup_session_db(sessiondb_conn)
+        if cache_conn is not None:
+            self.setup_cache(cache_conn)
 
         self.unsecure_router = APIRouter()
         self.auth_by_header_router = APIRouter(route_class=AuthByHeaderRouter)
@@ -489,35 +519,18 @@ class APIFactory:
             route_class=OptionalAuthByCookieOrHeaderRouter
         )
 
-        # For piccolo, dbtransaction is handled as dependency, we need separate
-        # routers with dbtransaction dependency if setup_db_transaction is called
-        self.unsecure_router_with_dbtransaction = None
-        self.auth_by_header_router_with_dbtransaction = None
-        self.auth_by_cookie_or_header_router_with_dbtransaction = None
-        self.optional_auth_by_header_router_with_dbtransaction = None
-        self.optional_auth_by_cookie_or_header_router_with_dbtransaction = None
-
         self.setup_auth_header(auth_header_name)
         self.setup_auth_cookie(auth_cookie_name)
 
     def list_routers(self) -> list[APIRouter]:
         # NOTE Here order of router inclusion is important.
-        # The secure router should be included before the router.
+        # The secure routers should be included before the unsecure router.
         return [
-            router
-            for router in (
-                self.auth_by_header_router,
-                self.auth_by_header_router_with_dbtransaction,
-                self.auth_by_cookie_or_header_router,
-                self.auth_by_cookie_or_header_router_with_dbtransaction,
-                self.optional_auth_by_header_router,
-                self.optional_auth_by_header_router_with_dbtransaction,
-                self.optional_auth_by_cookie_or_header_router,
-                self.optional_auth_by_cookie_or_header_router_with_dbtransaction,
-                self.unsecure_router,
-                self.unsecure_router_with_dbtransaction,
-            )
-            if router is not None
+            self.auth_by_header_router,
+            self.auth_by_cookie_or_header_router,
+            self.optional_auth_by_header_router,
+            self.optional_auth_by_cookie_or_header_router,
+            self.unsecure_router,
         ]
 
     def enable_multi_site(self, site_identifier: str):
@@ -528,34 +541,10 @@ class APIFactory:
             self.setup_session_db(self.sessiondb_conn)
 
     def setup_db_transaction(self, db):
-        if peewee_enabled:
-            if isinstance(db, AsyncPostgresqlDatabase):
-                self.db_tr_wrapper = async_dbtransaction(db)
-            else:
-                self.db_tr_wrapper = dbtransaction(db)
-
+        if isinstance(db, AsyncPostgresqlDatabase):
+            self.db_tr_wrapper = async_dbtransaction(db)
         else:
-            # For piccolo, dbtransaction is handled as dependency,
-            # we need separate routers with dbtransaction dependency
-            self.unsecure_router_with_dbtransaction = APIRouter(
-                dependencies=[dbtransaction(db)]
-            )
-            self.auth_by_header_router_with_dbtransaction = APIRouter(
-                route_class=AuthByHeaderRouter, dependencies=[dbtransaction(db)]
-            )
-            self.auth_by_cookie_or_header_router_with_dbtransaction = APIRouter(
-                route_class=AuthByCookieOrHeaderRouter,
-                dependencies=[dbtransaction(db)],
-            )
-            self.optional_auth_by_header_router_with_dbtransaction = APIRouter(
-                route_class=OptionalAuthByHeaderRouter, dependencies=[dbtransaction(db)]
-            )
-            self.optional_auth_by_cookie_or_header_router_with_dbtransaction = (
-                APIRouter(
-                    route_class=OptionalAuthByCookieOrHeaderRouter,
-                    dependencies=[dbtransaction(db)],
-                )
-            )
+            self.db_tr_wrapper = dbtransaction(db)
 
     def setup_honeybadger_monitoring(self):
         api_key = settings.HONEYBADGER_API_KEY
@@ -567,6 +556,36 @@ class APIFactory:
         hb = Honeybadger()
         hb.configure(api_key=api_key)
         self.honeybadger_wrapper = honeybadger_wrapper(hb)
+
+    def setup_cache(
+        self,
+        cache_conn,
+        *,
+        debug=None,
+        logger=None,
+        namespace=DEFAULT_KEY_PREFIX,
+        db_wrapper=None,
+    ):
+        """Configure Redis-backed API response caching for ``@ep.cache`` endpoints."""
+        if debug is None:
+            debug = bool(settings.get("DEBUG", False))
+        if logger is None:
+            from apphelpers.loggers import app_logger
+
+            logger = app_logger
+        self.api_cache = configure_api_cache(
+            cache_conn,
+            debug=debug,
+            logger=logger,
+            namespace=namespace,
+            db_wrapper=db_wrapper,
+        )
+        return self.api_cache
+
+    def _require_api_cache(self):
+        # Fall back to the process-wide cache so a Celery worker that calls
+        # configure_api_cache(...) can import endpoint modules without setup_cache.
+        return self.api_cache if self.api_cache is not None else get_api_cache()
 
     def setup_auth_header(self, auth_header_name: str):
         AuthByHeaderRouter.set_auth_header_name(auth_header_name)
@@ -727,56 +746,32 @@ class APIFactory:
         )
 
     def choose_router(self, f):
-        if peewee_enabled or getattr(f, "skip_dbtransaction", False):
-            if getattr(f, "auth_by_cookie_or_header", False):
-                if getattr(f, "login_optional", False):
-                    return self.optional_auth_by_cookie_or_header_router
-                else:  # login_required
-                    f.login_required = True
-                    return self.auth_by_cookie_or_header_router
-
-            elif getattr(f, "login_optional", False):
-                return self.optional_auth_by_header_router
-
-            elif getattr(f, "skip_authorization", False):
-                return self.unsecure_router
-
-            elif self.sessions:  # login_required
-                f.login_required = True
-                return self.auth_by_header_router
-
-            else:  # sessions config not set up
-                return self.unsecure_router
-
-        # For piccolo, dbtransaction is handled by separate routers
-        elif getattr(f, "auth_by_cookie_or_header", False):
+        if getattr(f, "auth_by_cookie_or_header", False):
             if getattr(f, "login_optional", False):
-                return self.optional_auth_by_cookie_or_header_router_with_dbtransaction
+                return self.optional_auth_by_cookie_or_header_router
             else:  # login_required
                 f.login_required = True
-                return self.auth_by_cookie_or_header_router_with_dbtransaction
+                return self.auth_by_cookie_or_header_router
 
         elif getattr(f, "login_optional", False):
-            return self.optional_auth_by_header_router_with_dbtransaction
+            return self.optional_auth_by_header_router
 
         elif getattr(f, "skip_authorization", False):
-            return self.unsecure_router_with_dbtransaction
+            return self.unsecure_router
 
         elif self.sessions:  # login_required
             f.login_required = True
-            return self.auth_by_header_router_with_dbtransaction
+            return self.auth_by_header_router
 
         else:  # sessions config not set up
-            return self.unsecure_router_with_dbtransaction
+            return self.unsecure_router
 
     def build(self, method, method_args, method_kw, f):
         module = f.__module__.split(".")[-1].strip("_")
         name = f.__name__.strip("_")
         response_model = getattr(f, "response_model", None)
         db_tr_wrapper = (
-            phony
-            if peewee_enabled is False or getattr(f, "skip_dbtransaction", False)
-            else self.db_tr_wrapper
+            phony if getattr(f, "skip_dbtransaction", False) else self.db_tr_wrapper
         )
 
         if "operation_id" not in method_kw:
@@ -800,9 +795,23 @@ class APIFactory:
             f"[{method.__name__.upper()}] => {f.__module__}:{f.__name__}",
         )
         m = method(*method_args, **method_kw)
-        f = self.access_wrapper(
-            self.honeybadger_wrapper(raise_not_found_on_none(db_tr_wrapper(f)))
-        )
+        cache_spec = getattr(f, "_api_cache_spec", None)
+        if cache_spec is not None:
+            api_cache = self._require_api_cache()
+            db_wrapped = db_tr_wrapper(cache_spec.func)
+            if "response_model" in method_kw:
+                db_wrapped = response_model_encoder(db_wrapped, method_kw)
+            not_found_enabled = getattr(f, "not_found_on_none", None) is True
+            api_cache.register_compute_fn(
+                cache_spec, db_wrapped, delete_on_none=not_found_enabled
+            )
+            compute_fn = raise_not_found_on_none(db_wrapped, enabled=not_found_enabled)
+            cached_f = api_cache.wrap_endpoint(cache_spec, compute_fn, outer_func=f)
+            f = self.access_wrapper(self.honeybadger_wrapper(cached_f))
+        else:
+            f = self.access_wrapper(
+                self.honeybadger_wrapper(raise_not_found_on_none(db_tr_wrapper(f)))
+            )
         # NOTE: ^ wrapper ordering is important. access_wrapper needs request which
         # others don't. If access_wrapper comes late in the order it won't be passed
         # request parameter.

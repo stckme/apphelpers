@@ -3,6 +3,13 @@ from __future__ import annotations
 from collections.abc import Iterable
 from enum import Enum
 
+from apphelpers.rest.cache import (
+    DEFAULT_LOCK_TIMEOUT,
+    DEFAULT_MAX_ENTRIES,
+    DEFAULT_WAIT_TIMEOUT,
+    make_cached_callable,
+)
+
 
 def _unpack(objs):
     if isinstance(objs, Iterable) and not isinstance(objs, (str, bytes)):
@@ -111,3 +118,50 @@ def skip_dbtransaction(func):
 
     func.skip_dbtransaction = True
     return func
+
+
+def cache(
+    ttl=None,
+    *,
+    idle_ttl=None,
+    key_prefix=None,
+    lock_timeout=DEFAULT_LOCK_TIMEOUT,
+    wait_timeout=DEFAULT_WAIT_TIMEOUT,
+    max_entries=DEFAULT_MAX_ENTRIES,
+):
+    """[FastAPI] Cache JSON-serializable API responses in Redis (never expiring).
+
+    Supports ``@ep.cache``, ``@ep.cache(ttl=None)``, and ``@ep.cache(ttl=60)``.
+    Parameters must be JSON-safe (int, float, str, bool, None, Enum, and
+    list / dict[str, ...] / Optional of these); anything else raises ``TypeError``
+    at decoration time. ``ttl=None`` on a function with parameters requires
+    ``idle_ttl``. At most ``max_entries`` parameter combinations are cached per
+    function (``None`` = unlimited); further combinations are served uncached.
+    Cache is built lazily on first request. Attaches ``.recompute(*args, **kwargs)``,
+    ``.stats(*args, **kwargs)``, and ``.delete(*args, **kwargs)`` on the decorated
+    callable. Periodic rebuilds and zero-hit auto-deletion are driven by
+    ``apphelpers.rest.cache.tick()`` (e.g. from a Celery Beat task).
+    """
+    if callable(ttl):
+        return make_cached_callable(
+            ttl,
+            ttl=None,
+            idle_ttl=idle_ttl,
+            key_prefix=key_prefix,
+            lock_timeout=lock_timeout,
+            wait_timeout=wait_timeout,
+            max_entries=max_entries,
+        )
+
+    def decorator(func):
+        return make_cached_callable(
+            func,
+            ttl=ttl,
+            idle_ttl=idle_ttl,
+            key_prefix=key_prefix,
+            lock_timeout=lock_timeout,
+            wait_timeout=wait_timeout,
+            max_entries=max_entries,
+        )
+
+    return decorator
