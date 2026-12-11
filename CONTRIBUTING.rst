@@ -126,7 +126,7 @@ Deploying
 ---------
 
 A reminder for the maintainers on how to deploy.
-Make sure all your changes are committed (including an entry in CHANGELOG.rst).
+Make sure all your changes are committed (including an entry in CHANGELOG.md).
 Then run::
 
 $ bumpversion patch # possible: major / minor / patch

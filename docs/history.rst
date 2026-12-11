@@ -1,1 +1,6 @@
-.. include:: ../CHANGELOG.rst
+=======
+History
+=======
+
+.. literalinclude:: ../CHANGELOG.md
+   :language: markdown

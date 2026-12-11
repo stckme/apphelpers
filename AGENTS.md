@@ -241,9 +241,9 @@ pytest tests/test_api_cache.py -k tick -q     # single file / test
    in `pyproject.toml` but **not** run by CI, so don't reorder imports in files you
    aren't otherwise changing.
 3. Sync/async twins updated together, with tests.
-4. User-facing changes get a `CHANGELOG.rst` entry. Larger features also update
+4. User-facing changes get a `CHANGELOG.md` entry. Larger features also update
    `docs/` (as `docs/api_caching.md` does for caching).
 5. Versioning follows existing practice: the feature change bumps the version and adds
-   the dated `CHANGELOG.rst` entry in the same change. Bump only when asked, and use
+   the dated `CHANGELOG.md` entry in the same change. Bump only when asked, and use
    `bumpversion minor|patch` (`.bumpversion.cfg` updates `pyproject.toml` and
    `apphelpers/__init__.py`; ignore the stale section in `setup.cfg`).
