@@ -136,10 +136,13 @@ the wrapper, and `build()` reads them from there.
 - **One cache per process.** Specs (`_registered_specs`, keyed by `key_prefix` or
   `module.qualname`) and framework-wrapped compute functions (`_compute_fns`) live
   in module-level registries, and `APIFactory` falls back to `get_api_cache()`.
-  The Celery worker must import the endpoint modules. Two functions with the same
-  `key_prefix` silently overwrite each other (known issue).
-  `None` results under `not_found_on_none` raise 404 and are not cached on the
-  request path. Exceptions are never cached.
+  The Celery worker must import the endpoint modules. A second, different
+  function with an existing cache id raises `ValueError`.
+  `None` results under `not_found_on_none` are never cached: the request path
+  raises 404, and `tick()`/`recompute()` delete the entry. Exceptions are never
+  cached.
+- **`tick()` reuses one event loop per thread** for async compute functions, because
+  async Peewee pools are loop-bound. Don't go back to `asyncio.run()` per call.
 - **Sync handlers behind `login_required` run on the event loop.** `access_wrapper` and
   the FastAPI Peewee `dbtransaction` wrapper are `async def` and call a sync `f`
   directly, so FastAPI's threadpool is bypassed. Blocking I/O in such handlers stalls

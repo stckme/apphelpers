@@ -920,3 +920,169 @@ async def test_redis_errors_trip_circuit_breaker(api_cache, monkeypatch):
     cache._redis_down_until = 0.0
     assert fetch_sync(3) == {"id": 3}
     assert attempts == {"async": 1, "sync": 1}
+
+
+def test_sync_tick_reuses_one_event_loop_for_async_compute():
+    """Async DB pools are loop-bound: every rebuild, in every tick, must run on
+    the same loop (asyncio.run per entry broke the second rebuild)."""
+    rconn = SyncRedis(**_redis_params(), decode_responses=True)
+    reset_api_cache(clear_registry=True)
+    cache = configure_api_cache(_redis_params(), namespace=TEST_NAMESPACE)
+    bound = {}
+
+    @ep.cache(ttl=0.05)
+    async def loop_bound(n: int):
+        loop = asyncio.get_running_loop()
+        if bound.setdefault("loop", loop) is not loop:
+            raise RuntimeError("attached to a different loop")
+        return n
+
+    try:
+        for n in (1, 2):
+            cache.recompute(loop_bound._api_cache_spec, lambda n: n, (n,), {})
+            rconn.hincrby(cache.cache_key_for(loop_bound, n), "hits", 1)
+        time.sleep(0.1)
+        assert tick() == {
+            "checked": 2,
+            "rebuilt": 2,
+            "deleted": 0,
+            "skipped": 0,
+            "errors": 0,
+        }
+        for n in (1, 2):
+            rconn.hincrby(cache.cache_key_for(loop_bound, n), "hits", 1)
+        time.sleep(0.1)
+        assert tick()["rebuilt"] == 2  # next Celery run: still the same loop
+    finally:
+        asyncio.run(cache.close())
+        assert bound["loop"].is_closed()
+        reset_api_cache(clear_registry=True)
+        keys = rconn.keys(f"{TEST_NAMESPACE}:*")
+        if keys:
+            rconn.delete(*keys)
+        rconn.close()
+
+
+def test_repeated_asyncio_run_atick_does_not_leak_connections():
+    import gc
+
+    admin = SyncRedis(**_redis_params(), decode_responses=True)
+    reset_api_cache(clear_registry=True)
+    cache = configure_api_cache(_redis_params(), namespace=TEST_NAMESPACE)
+
+    @ep.cache(ttl=0.01)
+    async def report(n: int):
+        return n
+
+    async def seed():
+        await report(1)
+        await report(1)
+
+    gc.disable()
+    try:
+        asyncio.run(seed())
+        before = len(admin.client_list())
+        for _ in range(15):
+            asyncio.run(atick())
+        assert len(admin.client_list()) <= before
+    finally:
+        gc.enable()
+        asyncio.run(cache.close())
+        reset_api_cache(clear_registry=True)
+        keys = admin.keys(f"{TEST_NAMESPACE}:*")
+        if keys:
+            admin.delete(*keys)
+        admin.close()
+
+
+def test_duplicate_cache_ids_are_rejected():
+    reset_api_cache(clear_registry=True)
+
+    @ep.cache(ttl=60, key_prefix="books")
+    def list_books():
+        return ["a"]
+
+    with pytest.raises(ValueError, match="'books' is already used by"):
+
+        @ep.cache(ttl=60, key_prefix="books")
+        def count_books():
+            return 1
+
+    # Re-decorating the same function (e.g. a module reload) is fine
+    ep.cache(ttl=60, key_prefix="books")(list_books.__wrapped__)
+    reset_api_cache(clear_registry=True)
+
+
+@pytest.mark.asyncio
+async def test_none_results_delete_entries_for_not_found_endpoints(api_cache):
+    cache, _ = api_cache
+    books = {5: "Dune"}
+
+    @ep.cache(ttl=0.1)
+    async def get_book(book_id: int):
+        return books.get(book_id)
+
+    @ep.cache(ttl=0.1)
+    def get_book_sync(book_id: int):
+        return books.get(book_id)
+
+    for fn in (get_book, get_book_sync):
+        cache.register_compute_fn(
+            fn._api_cache_spec, fn.__wrapped__, delete_on_none=True
+        )
+
+    assert await get_book(5) == "Dune"
+    assert await get_book(5) == "Dune"  # hit
+    assert get_book_sync(5) == "Dune"
+    assert get_book_sync(5) == "Dune"  # hit
+
+    del books[5]
+    await asyncio.sleep(0.15)
+    res = await atick()
+    assert res["deleted"] == 2
+    assert res["rebuilt"] == 0
+    assert await get_book.stats(5) is None
+    assert get_book_sync.stats(5) is None
+
+    # recompute() of a vanished resource also deletes instead of caching null
+    books[6] = "Emma"
+    await get_book(6)
+    get_book_sync(6)
+    del books[6]
+    assert await get_book.recompute(6) is None
+    assert await get_book.stats(6) is None
+    assert get_book_sync.recompute(6) is None
+    assert get_book_sync.stats(6) is None
+
+
+@pytest.mark.asyncio
+async def test_tick_deletes_entries_whose_params_no_longer_bind(api_cache):
+    cache, rconn = api_cache
+
+    @ep.cache(ttl=0.1)
+    async def list_books(page_no: int):
+        return [page_no]
+
+    @ep.cache(ttl=0.1)
+    def list_books_sync(page_no: int):
+        return [page_no]
+
+    await list_books(1)
+    await list_books(1)  # hit
+    list_books_sync(1)
+    list_books_sync(1)  # hit
+    # Simulate entries written before the parameter was renamed from "page"
+    for key in (
+        cache.cache_key_for(list_books, 1),
+        cache.cache_key_for(list_books_sync, 1),
+    ):
+        await rconn.hset(key, "params", '{"page":1}')
+
+    await asyncio.sleep(0.15)
+    res = await atick(funcs=[list_books])
+    assert res == {"checked": 1, "rebuilt": 0, "deleted": 1, "skipped": 0, "errors": 0}
+    assert await list_books.stats(1) is None
+
+    res = await asyncio.to_thread(tick, funcs=[list_books_sync])
+    assert res == {"checked": 1, "rebuilt": 0, "deleted": 1, "skipped": 0, "errors": 0}
+    assert list_books_sync.stats(1) is None

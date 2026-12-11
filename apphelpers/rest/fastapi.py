@@ -801,8 +801,10 @@ class APIFactory:
             db_wrapped = db_tr_wrapper(cache_spec.func)
             if "response_model" in method_kw:
                 db_wrapped = response_model_encoder(db_wrapped, method_kw)
-            api_cache.register_compute_fn(cache_spec, db_wrapped)
             not_found_enabled = getattr(f, "not_found_on_none", None) is True
+            api_cache.register_compute_fn(
+                cache_spec, db_wrapped, delete_on_none=not_found_enabled
+            )
             compute_fn = raise_not_found_on_none(db_wrapped, enabled=not_found_enabled)
             cached_f = api_cache.wrap_endpoint(cache_spec, compute_fn, outer_func=f)
             f = self.access_wrapper(self.honeybadger_wrapper(cached_f))

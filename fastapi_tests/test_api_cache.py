@@ -60,6 +60,7 @@ async def cached_app_bundle():
         "secure_calls": 0,
         "not_found_calls": 0,
         "book_calls": 0,
+        "titles": {5: "Dune"},
     }
 
     @ep.skip_authorization
@@ -101,6 +102,13 @@ async def cached_app_bundle():
             return None
         return {"name": name, "count": state["not_found_calls"]}
 
+    # not_found_on_none + tick: a vanished resource must go back to 404
+    @ep.skip_authorization
+    @ep.not_found_on_none
+    @ep.cache(ttl=0.1)
+    async def get_title(book_id: int):
+        return state["titles"].get(book_id)
+
     # Returns a model instance with an unset optional field
     @ep.skip_authorization
     @ep.response_model(ItemSchema)
@@ -133,6 +141,7 @@ async def cached_app_bundle():
     api_factory.get("/secure-below")(secure_below)
     api_factory.get("/items/{name}")(get_item)
     api_factory.get("/model-items/{name}")(get_model_item)
+    api_factory.get("/titles/{book_id}")(get_title)
     api_factory.get("/cached-books")(cached_book_count)
 
     app = fastapi.FastAPI()
@@ -155,6 +164,7 @@ async def cached_app_bundle():
                 "secure_below": secure_below,
                 "get_item": get_item,
                 "get_model_item": get_model_item,
+                "get_title": get_title,
                 "cached_book_count": cached_book_count,
             },
         }
@@ -405,3 +415,21 @@ async def test_factory_without_setup_cache_uses_configured_global_cache():
         rconn = AsyncRedis(**_redis_conn(), decode_responses=True)
         await _clear_cache_keys(rconn)
         await rconn.aclose()
+
+
+@pytest.mark.asyncio
+async def test_fastapi_not_found_after_tick_when_resource_vanishes(cached_app_bundle):
+    client = cached_app_bundle["client"]
+    state = cached_app_bundle["state"]
+    get_title = cached_app_bundle["endpoints"]["get_title"]
+
+    assert (await client.get("/titles/5")).json() == "Dune"
+    assert (await client.get("/titles/5")).json() == "Dune"  # hit
+    assert (await client.get("/titles/6")).status_code == 404
+
+    del state["titles"][5]
+    await asyncio.sleep(0.15)
+    res = await atick(funcs=[get_title])
+    assert res["deleted"] == 1
+    assert res["rebuilt"] == 0
+    assert (await client.get("/titles/5")).status_code == 404

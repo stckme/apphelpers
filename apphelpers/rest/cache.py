@@ -438,6 +438,12 @@ class APICache:
         self._sync_lock = threading.Lock()
         self._sync_inflight: dict[str, threading.Event] = {}
 
+        # Event loops the sync tick() runs async compute functions on: one per
+        # thread, reused across ticks, because async DB pools (e.g. async Peewee)
+        # are bound to the loop they were first used on.
+        self._tick_local = threading.local()
+        self._tick_loops: list[asyncio.AbstractEventLoop] = []
+
     def _register_existing_client(self, client: Any) -> None:
         from redis import Redis as SyncRedis
         from redis.asyncio import Redis as AsyncRedis
@@ -496,14 +502,25 @@ class APICache:
         return self._sync_client
 
     def register_compute_fn(
-        self, spec: CacheSpec, compute_fn: Callable[..., Any]
+        self,
+        spec: CacheSpec,
+        compute_fn: Callable[..., Any],
+        *,
+        delete_on_none: bool = False,
     ) -> None:
         """Bind a framework-wrapped compute callable (e.g. with DB transaction).
 
         Stored in the module-level registry so every ``APICache`` instance (e.g. one
         configured later in a Celery worker) rebuilds through the same callable.
+        ``delete_on_none`` (for ``not_found_on_none`` endpoints) makes ``tick()``
+        and ``recompute()`` delete the entry when the result is ``None`` instead
+        of caching ``null``, so the endpoint answers 404 again.
         """
         _compute_fns[spec.func] = compute_fn
+        if delete_on_none:
+            _delete_on_none.add(spec.func)
+        else:
+            _delete_on_none.discard(spec.func)
 
     def _log_hit(self, func_name: str, key: str) -> None:
         if not self.debug:
@@ -768,6 +785,9 @@ class APICache:
         """Immediately execute ``compute_fn``, overwrite cache, and clear hit stats."""
         key, params_json = build_cache_key(spec, args, kwargs, self.namespace)
         result = await self._acall(compute_fn, args, kwargs)
+        if result is None and spec.func in _delete_on_none:
+            await self._adelete_key(key, spec, force=True)
+            return None
         encoded = _to_jsonable(result)
         if _params_too_large(params_json):
             self._warn_params_too_large(spec)
@@ -1009,6 +1029,9 @@ class APICache:
         """Synchronously execute ``compute_fn``, overwrite cache, and clear stats."""
         key, params_json = build_cache_key(spec, args, kwargs, self.namespace)
         result = compute_fn(*args, **kwargs)
+        if result is None and spec.func in _delete_on_none:
+            self._delete_key(key, spec, force=True)
+            return None
         encoded = _to_jsonable(result)
         if _params_too_large(params_json):
             self._warn_params_too_large(spec)
@@ -1101,12 +1124,39 @@ class APICache:
         wrapper = db_wrapper if db_wrapper is not None else self.db_wrapper
         return wrapper(fn) if wrapper is not None else fn
 
+    def _tick_loop(self) -> asyncio.AbstractEventLoop:
+        loop = getattr(self._tick_local, "loop", None)
+        if loop is None or loop.is_closed():
+            loop = asyncio.new_event_loop()
+            self._tick_local.loop = loop
+            with self._sync_lock:
+                self._tick_loops.append(loop)
+        return loop
+
     def _sync_invoke_for_tick(
         self, fn: Callable[..., Any], params: dict[str, Any]
     ) -> Any:
         if inspect.iscoroutinefunction(fn):
-            return asyncio.run(fn(**params))
+            return self._tick_loop().run_until_complete(fn(**params))
         return fn(**params)
+
+    def _rebuild_params(
+        self, spec: CacheSpec, key: str, params: dict[str, Any]
+    ) -> Optional[dict[str, Any]]:
+        """Return call kwargs for a rebuild, or ``None`` if the stored params no
+        longer fit the function (e.g. a parameter was renamed in a deploy)."""
+        try:
+            call_params = _coerce_params(spec, params)
+            inspect.signature(spec.func).bind(**call_params)
+        except (TypeError, ValueError) as exc:
+            self._warn(
+                spec,
+                "stale_params",
+                f"deleting {key}: stored params no longer match the signature "
+                f"({exc})",
+            )
+            return None
+        return call_params
 
     def tick(
         self,
@@ -1122,6 +1172,12 @@ class APICache:
           and resets ``hits`` to ``0``.
         - When ``ttl`` has elapsed (or ``idle_ttl`` for ``ttl=None``) and ``hits == 0``:
           atomically deletes the unused entry without rebuilding.
+        - Entries whose stored params no longer fit the function's signature, and
+          entries of ``not_found_on_none`` endpoints that now return ``None``, are
+          deleted instead of rebuilt.
+
+        Async compute functions run on a per-thread event loop that is reused
+        across ticks, so loop-bound DB pools keep working.
         """
         rconn = self._get_sync_client()
         summary = {"checked": 0, "rebuilt": 0, "deleted": 0, "skipped": 0, "errors": 0}
@@ -1163,9 +1219,16 @@ class APICache:
                     params_json = json.dumps(
                         params, sort_keys=True, separators=(",", ":")
                     )
-                    result = self._sync_invoke_for_tick(
-                        compute_fn, _coerce_params(spec, params)
-                    )
+                    call_params = self._rebuild_params(spec, key, params)
+                    if call_params is None:
+                        self._delete_key(key, spec, force=True)
+                        summary["deleted"] += 1
+                        continue
+                    result = self._sync_invoke_for_tick(compute_fn, call_params)
+                    if result is None and spec.func in _delete_on_none:
+                        self._delete_key(key, spec, force=True)
+                        summary["deleted"] += 1
+                        continue
                     self._write_entry(key, _to_jsonable(result), params_json, spec=spec)
                     summary["rebuilt"] += 1
                 except Exception as exc:
@@ -1185,7 +1248,27 @@ class APICache:
         *,
         db_wrapper: Optional[Callable[[Callable[..., Any]], Callable[..., Any]]] = None,
     ) -> dict[str, int]:
-        """Async counterpart to ``tick()``."""
+        """Async counterpart to ``tick()``.
+
+        If this call had to create the Redis client (e.g. ``asyncio.run(atick())``
+        in a fresh event loop), it closes the client before returning, so repeated
+        runs don't leave connections open.
+        """
+        running_loop = asyncio.get_running_loop()
+        reuses_client = self._async_client is not None and (
+            not self._owns_async_client or self._async_client_loop is running_loop
+        )
+        try:
+            return await self._atick(funcs, db_wrapper)
+        finally:
+            if not reuses_client:
+                await self._aclose_owned_async_client()
+
+    async def _atick(
+        self,
+        funcs: Optional[Iterable[Callable[..., Any]]],
+        db_wrapper: Optional[Callable[[Callable[..., Any]], Callable[..., Any]]],
+    ) -> dict[str, int]:
         rconn = self._get_async_client()
         summary = {"checked": 0, "rebuilt": 0, "deleted": 0, "skipped": 0, "errors": 0}
 
@@ -1226,9 +1309,16 @@ class APICache:
                     params_json = json.dumps(
                         params, sort_keys=True, separators=(",", ":")
                     )
-                    result = await self._acall(
-                        compute_fn, (), _coerce_params(spec, params)
-                    )
+                    call_params = self._rebuild_params(spec, key, params)
+                    if call_params is None:
+                        await self._adelete_key(key, spec, force=True)
+                        summary["deleted"] += 1
+                        continue
+                    result = await self._acall(compute_fn, (), call_params)
+                    if result is None and spec.func in _delete_on_none:
+                        await self._adelete_key(key, spec, force=True)
+                        summary["deleted"] += 1
+                        continue
                     await self._awrite_entry(
                         key, _to_jsonable(result), params_json, spec=spec
                     )
@@ -1244,8 +1334,7 @@ class APICache:
 
         return summary
 
-    async def close(self) -> None:
-        """Close owned Redis connections."""
+    async def _aclose_owned_async_client(self) -> None:
         if self._owns_async_client and self._async_client is not None:
             try:
                 running_loop = asyncio.get_running_loop()
@@ -1259,6 +1348,16 @@ class APICache:
             self._async_client = None
             self._async_client_loop = None
             self._owns_async_client = False
+
+    async def close(self) -> None:
+        """Close owned Redis connections and the sync tick() event loops."""
+        await self._aclose_owned_async_client()
+
+        with self._sync_lock:
+            tick_loops, self._tick_loops = self._tick_loops, []
+        for loop in tick_loops:
+            if not loop.is_running() and not loop.is_closed():
+                loop.close()
 
         if self._owns_sync_client and self._sync_client is not None:
             self._sync_client.close()
@@ -1274,6 +1373,8 @@ _default_cache: Optional[APICache] = None
 _registered_specs: dict[str, CacheSpec] = {}
 # Framework-wrapped compute callables (DB transaction etc.), keyed by raw function
 _compute_fns: dict[Callable[..., Any], Callable[..., Any]] = {}
+# Raw functions of not_found_on_none endpoints (None result => delete, don't cache)
+_delete_on_none: set[Callable[..., Any]] = set()
 
 
 def configure_api_cache(
@@ -1313,6 +1414,7 @@ def reset_api_cache(*, clear_registry: bool = False) -> None:
     if clear_registry:
         _registered_specs.clear()
         _compute_fns.clear()
+        _delete_on_none.clear()
 
 
 def get_registered_specs() -> dict[str, CacheSpec]:
@@ -1347,6 +1449,22 @@ def _require_cache_spec(func: Callable[..., Any]) -> CacheSpec:
     return spec
 
 
+def _definition_site(func: Callable[..., Any]) -> tuple[Any, ...]:
+    code = getattr(func, "__code__", None)
+    return (
+        func.__module__,
+        func.__qualname__,
+        getattr(code, "co_filename", None),
+        getattr(code, "co_firstlineno", None),
+    )
+
+
+def _same_definition(a: Callable[..., Any], b: Callable[..., Any]) -> bool:
+    """True for the same function, or the same ``def`` re-executed (e.g. a module
+    reload); False for two different functions sharing a cache id."""
+    return a is b or _definition_site(a) == _definition_site(b)
+
+
 def make_cached_callable(
     func: Callable[..., Any],
     *,
@@ -1367,6 +1485,14 @@ def make_cached_callable(
         wait_timeout=wait_timeout,
         max_entries=max_entries,
     )
+    existing = _registered_specs.get(spec.func_id)
+    if existing is not None and not _same_definition(existing.func, func):
+        raise ValueError(
+            f"@ep.cache on {func.__module__}.{func.__qualname__}: cache id "
+            f"'{spec.func_id}' is already used by "
+            f"{existing.func.__module__}.{existing.func.__qualname__}. "
+            "Pass a unique key_prefix."
+        )
     _registered_specs[spec.func_id] = spec
 
     if inspect.iscoroutinefunction(func):

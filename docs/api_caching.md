@@ -183,12 +183,32 @@ celery_app = Celery("myapp", broker="redis://127.0.0.1:6379/0")
 celery_app.add_periodic_task(schedule=60, task=tick)
 ```
 
-`tick()` runs both sync `def` and `async def` cached functions (an async
-`atick()` is also available). It returns a summary dictionary:
+`tick()` runs both sync `def` and `async def` cached functions. Async functions
+run on one event loop per worker thread that is reused across ticks, so async DB
+pools (e.g. async Peewee, which is bound to the loop it first ran on) keep working.
+Prefer `tick()` for Celery. `atick()` is the async counterpart for code already
+running in an event loop. If it has to create its own Redis client (e.g. in
+`asyncio.run(atick())`), it closes that client before returning.
+
+It returns a summary dictionary:
 
 ```python
 {"checked": 10, "rebuilt": 3, "deleted": 1, "skipped": 0, "errors": 0}
 ```
+
+Besides deleting zero-hit entries, `tick()` deletes (rather than rebuilds):
+
+- entries whose stored parameters no longer fit the function, e.g. after a
+  parameter was renamed in a deploy. The next request rebuilds them under the new
+  signature.
+- entries of `@ep.not_found_on_none` endpoints whose handler now returns `None`,
+  so the endpoint answers 404 again instead of serving a cached `null`.
+  `recompute()` does the same.
+
+Each cached function needs a unique cache id: its `key_prefix`, or else its
+`module.qualname`. Registering a second, different function under an id that is
+already in use raises `ValueError`. Re-running the same `def` (e.g. on a module
+reload) is allowed.
 
 ## Notes on Serialization & Parameters
 
