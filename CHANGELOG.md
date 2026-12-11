@@ -1,6 +1,6 @@
 # History
 
-## 0.105.0 (unreleased)
+## 0.105.0 (2026-12-11)
 
 - Added Redis-backed API response caching for FastAPI endpoints (`@ep.cache`,
   `APIFactory.setup_cache`, `apphelpers.rest.cache.tick`); see
