@@ -343,23 +343,27 @@ class TestRest:
         assert response.status_code == 200
         assert "python-httpx" in response.text
 
-    async def test_piccolo(self, client: httpx.AsyncClient):
-        url = base_url + "count-books"
-        response = await client.get(url)
-        assert response.json() == 0
+    async def test_db_transactions(self, client: httpx.AsyncClient):
+        from fastapi_tests.app.models import Book, db
 
-        url = base_url + "add-books"
-        data = {"succeed": True}
-        response = await client.post(url, params=data)
-        assert response.status_code == 200
+        await db.aexecute(Book.delete())
+        count_url = base_url + "count-books"
+        try:
+            response = await client.get(count_url)
+            assert response.json() == 0
 
-        url = base_url + "count-books"
-        response = await client.get(url)
-        assert response.json() == 3
+            for path, added in (("add-books", 3), ("add-books-sync", 2)):
+                expected = (await client.get(count_url)).json() + added
+                response = await client.post(base_url + path, params={"succeed": True})
+                assert response.status_code == 200
+                assert (await client.get(count_url)).json() == expected
 
-        url = base_url + "count-books"
-        response = await client.get(url)
-        assert response.json() == 3
+                # A failing handler rolls back everything it wrote
+                with pytest.raises(ValueError, match="Failure"):
+                    await client.post(base_url + path, params={"succeed": False})
+                assert (await client.get(count_url)).json() == expected
+        finally:
+            await db.aexecute(Book.delete())
 
     async def test_honeybadger_wrapper(self):
 

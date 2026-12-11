@@ -108,12 +108,12 @@ async def cached_app_bundle():
     async def get_model_item(name: str):
         return ItemSchema(name=name, count=7)
 
-    # Test Piccolo DB transaction inside cache miss (skipped on cache hit)
+    # Test DB transaction inside cache miss (skipped on cache hit)
     @ep.skip_authorization
     @ep.cache(ttl=0.1)
     async def cached_book_count():
         state["book_calls"] += 1
-        return await Book.count()
+        return await db.count(Book.select())
 
     logger = logging.getLogger("test_fastapi_api_cache")
     logger.setLevel(logging.DEBUG)
@@ -306,9 +306,9 @@ async def test_fastapi_db_cached_endpoint_recompute_and_tick(cached_app_bundle):
     state = cached_app_bundle["state"]
     cached_book_count = cached_app_bundle["endpoints"]["cached_book_count"]
 
-    await Book.delete(force=True).run()
+    await db.aexecute(Book.delete())
     try:
-        await Book.insert(Book(name="Clean Code")).run()
+        await Book.acreate(name="Clean Code")
 
         r1 = await client.get("/cached-books")
         assert r1.status_code == 200
@@ -316,13 +316,13 @@ async def test_fastapi_db_cached_endpoint_recompute_and_tick(cached_app_bundle):
         assert state["book_calls"] == 1
 
         # Insert another book; cached endpoint still returns 1 and increments hits
-        await Book.insert(Book(name="Refactoring")).run()
+        await Book.acreate(name="Refactoring")
         r2 = await client.get("/cached-books")
         assert r2.json() == 1
         assert state["book_calls"] == 1
         assert (await cached_book_count.stats())["hits"] == 1
 
-        # Tick rebuilds inside Piccolo DB transaction once TTL passes
+        # Tick rebuilds inside a DB transaction once TTL passes
         await asyncio.sleep(0.15)
         res = await atick(funcs=[cached_book_count])
         assert res["rebuilt"] == 1
@@ -330,11 +330,11 @@ async def test_fastapi_db_cached_endpoint_recompute_and_tick(cached_app_bundle):
         assert (await client.get("/cached-books")).json() == 2
 
         # Explicit recompute refreshes immediately too
-        await Book.insert(Book(name="Design Patterns")).run()
+        await Book.acreate(name="Design Patterns")
         assert await cached_book_count.recompute() == 3
         assert (await client.get("/cached-books")).json() == 3
     finally:
-        await Book.delete(force=True).run()
+        await db.aexecute(Book.delete())
 
 
 def test_registering_cached_endpoint_without_setup_cache_raises():

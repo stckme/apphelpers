@@ -12,6 +12,9 @@ History
   and requires ``idle_ttl`` with ``ttl=None`` on functions with parameters
 * Cached endpoints fall back to calling the handler when Redis is unavailable
 * Python 3.10+ is required
+* Removed Piccolo support (``apphelpers.db.piccolo``); Peewee and async Peewee
+  are the supported ORMs. ``apphelpers.db.peewee_enabled`` was removed and
+  ``APIFactory`` no longer creates ``*_with_dbtransaction`` routers
 
 0.104.0 (2026-11-27)
 --------------------

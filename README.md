@@ -18,11 +18,14 @@ Common helper libraries for Python Apps
 ## Development Setup
 
 ```bash
-sudo apt-get install postgresql
-sudo -u postgres createuser -d  $USERNAME -P
-createdb mydb
-pip install 'piccolo[postgres]'
+docker-compose up -d                      # PostgreSQL :5432 and Redis :6379
+pip install -r requirements_dev.txt -e .  # Python 3.10+
+export SETTINGS_DIR=.
+pytest fastapi_tests
+pytest tests
 ```
+
+See `AGENTS.md` for architecture notes and contribution rules.
 
 ## Credits
 

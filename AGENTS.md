@@ -15,7 +15,7 @@ likely to save you from shipping a bug.
 
 1. **No new runtime dependencies.** `pyproject.toml` `dependencies` is deliberately just
    `loguru` + `google-auth`. Everything else (FastAPI, Hug, Peewee, asyncpg, greenlet,
-   Piccolo, redis, Celery, honeybadger, converge, html2text, PyJWT, pytz, …) is optional
+   redis, Celery, honeybadger, converge, html2text, PyJWT, pytz, …) is optional
    and installed by the consumer. Import optional packages inside the module that needs
    them. Dev/test packages go in `requirements_dev.txt`.
 2. **Python ≥ 3.10** (`requires-python` in `pyproject.toml`). The code uses
@@ -57,7 +57,7 @@ api_factory = APIFactory(
     cache_conn=...,            # or api_factory.setup_cache(...); needed for @ep.cache
 )
 api_factory.setup_honeybadger_monitoring()   # reads settings.HONEYBADGER_API_KEY
-api_factory.setup_db_transaction(db)         # Peewee db, AsyncPostgresqlDatabase, or Piccolo engine
+api_factory.setup_db_transaction(db)         # Peewee db or AsyncPostgresqlDatabase
 setup_routes(api_factory)                    # @api_factory.get(...) etc.
 app = fastapi.FastAPI(lifespan=...)
 for router in api_factory.list_routers():    # auth routers first, unsecure last: keep it that way
@@ -79,10 +79,6 @@ registered, and nothing tells you so.
 | none, sessions configured                       | auth_by_header_router (sets `f.login_required = True`) |
 | none, no sessions                               | unsecure_router                           |
 
-Under Piccolo with `setup_db_transaction`, each router has a `*_with_dbtransaction`
-twin that carries the transaction as a router `Depends`. Endpoints with
-`@ep.skip_dbtransaction` or `@ep.cache` use the plain routers.
-
 The auth `APIRoute` subclasses load the session from Redis into
 `request.state.user` (a `User`). Optional-auth routers swallow `InvalidSessionError`.
 
@@ -91,7 +87,7 @@ Wrapper nesting, outermost first:
 ```
 normal:  access_wrapper(honeybadger_wrapper(raise_not_found_on_none(db_tr_wrapper(f))))
 cached:  access_wrapper(honeybadger_wrapper(cached_endpoint))
-         where a cache miss runs raise_not_found_on_none(db_wrapper(raw_f))
+         where a cache miss runs raise_not_found_on_none(db_tr_wrapper(raw_f))
 ```
 
 - `access_wrapper` must stay outermost. It adds `_request: Request` to the signature so
@@ -103,8 +99,8 @@ cached:  access_wrapper(honeybadger_wrapper(cached_endpoint))
   `user.site_groups[site_id]` before group checks.
 - **Transactions:** sync Peewee → `dbtransaction(db)`. `AsyncPostgresqlDatabase` →
   `async_dbtransaction(db)`; a sync `def` handler runs via `await db.run(f, …)` in a
-  greenlet. Piccolo → router dependency, or `_piccolo_tr_wrapper` for cached compute.
-  Consumers using async Peewee must `await db.close_pool()` in lifespan teardown.
+  greenlet. Consumers using async Peewee must `await db.close_pool()` in lifespan
+  teardown. Peewee is the only supported ORM (Piccolo support was removed).
 - `build()` sets defaults: `operation_id = f"{name}_{module}"`, `tags=[module]`,
   `response_model_exclude_unset=True` whenever a response model is set. Relative
   paths get `urls_prefix`; trailing `/` is stripped.
@@ -154,10 +150,11 @@ the wrapper, and `build()` reads them from there.
   `decode_responses=True`, because session hash values are pickled bytes. Cached models
   (`utilities/caching*`) and `APICache` expect or force `decode_responses=True`. Don't
   share one client between them.
-- **Import-time side effects.** `apphelpers.db` and `apphelpers.errors` pick a backend
-  at import time and `print` it. If both are installed, Piccolo beats Peewee and
-  FastAPI beats Hug. In the dev venv both are installed, so `apphelpers.db` is Piccolo
-  there, and Peewee tests import `apphelpers.db.peewee` directly.
+- **Import-time side effects.** `apphelpers.errors` picks FastAPI or Hug errors at
+  import time and `print`s its choice; FastAPI wins when both are installed (as in
+  the dev venv). `apphelpers.db` imports both Peewee modules, so `rest/fastapi.py`
+  and `rest/hug.py` need `peewee`, `asyncpg` and `greenlet` installed.
+  `db/peewee.py` borrows Hug's `wraps` when Hug is installed.
   `apphelpers.loggers` creates `logs/` and writes `app.log` on import. `rest/fastapi.py`
   and `rest/common.py` import `honeybadger` only if `HONEYBADGER_API_KEY` is set.
 - **`get_user_ip` raises `KeyError`** when `X-Forwarded-For` is missing, and the
@@ -200,7 +197,7 @@ the wrapper, and `build()` reads them from there.
 | `rest/hug.py` | legacy Hug factory |
 | `rest/common.py` | `User`, `phony`, `notify_honeybadger` |
 | `sessions.py`, `async_sessions.py` | `SessionDBHandler` |
-| `db/{peewee,async_peewee,piccolo}.py` | pools, base models, `dbtransaction(_ctx)`, setup/destroy helpers |
+| `db/{peewee,async_peewee}.py` | pools, base models, `dbtransaction(_ctx)`, setup/destroy helpers |
 | `errors/{fastapi,hug}.py` | `BaseError` + HTTP errors |
 | `utilities/caching.py`, `async_caching.py` | declarative Redis cached models |
 | `utilities/celery.py` | `Celery` subclass (`add_periodic_task`, `task_with_apply_async`) |
@@ -218,8 +215,8 @@ code errors.
 ```bash
 pip install -r requirements_dev.txt -e .     # Python 3.10
 export SETTINGS_DIR=.                         # converge loads default_settings.py; tests `import settings`
-pytest fastapi_tests                          # FastAPI + Piccolo + API cache (asyncio_mode=auto, session loop)
-pytest tests                                  # Hug, sessions, cached models, Peewee, async Peewee, Piccolo, API cache
+pytest fastapi_tests                          # FastAPI + async Peewee + API cache (asyncio_mode=auto, session loop)
+pytest tests                                  # Hug, sessions, cached models, Peewee, async Peewee, API cache
 pytest tests/test_api_cache.py -k tick -q     # single file / test
 ```
 
